@@ -16,38 +16,64 @@ protocol directly, and nothing async crosses the FFI boundary.
 
 ## Core API
 
-protocol::note_info_request(url) -> Request { url, new_secrets, outputs }
+Every field LUD-25/26 add to another LUD's response is in ONE `lnurlcash`
+object (luds 3751008): withdrawLink, mintPubkey, fees on the mint payRequest;
+mintPubkey, fees, c on a note's withdrawRequest; credit on a mint invoice.
+The flat top-level shape before it is refused. A withdrawRequest without
+lnurlcash is a plain LUD-03 voucher, never a note.
+
+protocol::note_info_request(url) -> Request { method, url, body, new_secrets, outputs }
+  Method::Get, or Method::Post with a form body (application/
+  x-www-form-urlencoded): swaps and internal transfers. The body carries the
+  spends - follow no redirect off the host, never log it.
 protocol::parse_note_info(&Value, queried_url, Policy) -> WithdrawRequestInfo
-protocol::rotate_request(callback, k1, new_secret) -> Request
-protocol::split_request(callback, k1s, amount_msat, new_secret, change_secret) -> Request
-protocol::merge_request(callback, k1s, new_secret) -> Request
-protocol::melt_request(callback, k1, bolt11) -> Request
+  { .., mint_pubkey, fees: MintFee, pay_link, signature }; melt_bounds() =
+  (value rounded down to whole sats, value): a melt's pr may be for any
+  amount in it, or amountless (luds b071263). The whole note burns.
+protocol::melt_request(callback, k1, bolt11) -> Request   GET, exactly one k1
+A SWAP (luds bea9255) is rotate, split and merge in one: a form POST to the
+callback as given, every k1 to burn, a p per resulting note, one fewer amount
+than p (whole msat, > 0). Each p but the last is worth its amount, the last
+the rest; under 1000 msat the service refuses "insufficient value".
+protocol::swap_request(callback, k1s, new_secrets, amounts_msat) -> Request
+protocol::swap_request_with_outputs(callback, k1s, outputs, amounts_msat)
+  Refused before sending: no k1, no p, wrong amount count, a 0 amount, a p
+  naming no note, two k1 or two p naming one Q (compared decoded).
+protocol::swap_remainder(value_in, amounts) -> Option<u64>  the last p's value
+protocol::rotate_request / split_request(.., amount_msat, new, change) /
+  merge_request, and *_with_hash: two-output wrappers over swap_request.
 protocol::parse_mutation(&Value, MutationKind, &request.outputs, Policy)
-  -> MutationResponse. outputs = what the rotate/split/merge named, recorded
-  on the Request: [output], or [output, change] for a split. A cp1 output is
-  owed its cs1 in c (c2 for a split's change) ALWAYS, whatever the policy;
-  without it the mutation is Unverifiable. A bearer output named by its hash
-  is owed one too (luds fd80cdd) unless require_signatures is turned off. A
-  missing output reads as a hash. Signatures come back as sent, unverified.
-  MutationKind::{Melt,Rotate,Split,Merge} - a melt mints nothing and owes
-  none; its MutationResponse.verify is LUD-21 verify, read with
-  parse_melt_verify -> MeltState::{InFlight, Settled{preimage}, Failed}
-  (Failed = "Not found": the payment failed and the note is restored).
+  -> MutationResponse { certificates: Vec<Option<String>>, pr, verify }.
+  A swap answers "c": [cs1, ...], the i-th for the i-th p. A cp1 output
+  without its cs1 is Unverifiable ALWAYS; a bearer output too unless
+  require_signatures is off. A bare-string c, or c/c2, certifies nothing.
+  signature() / change_signature() = first / last. MutationKind::{Melt,
+  Rotate,Split,Merge} - a melt mints nothing and owes none; its verify is
+  LUD-21 verify, read with parse_melt_verify -> MeltState::{InFlight,
+  Settled{preimage}, Failed} (Failed = any error but "rate limited": the
+  payment failed and the note is restored - confirm by looking it up).
 protocol::Policy { require_signatures, require_mint_pubkey }  both default
   true. require_signatures off admits a mint with no signer.
   require_mint_pubkey refuses a withdrawRequest with no valid mintPubkey.
   Build with ..Policy::default().
-protocol::parse_note_info also returns `signature`: the c LUD-25 has the
-  informational GET return for the queried note, as sent, and `pay_link`,
-  which it requires. Same on NoteInfoByHash. A burned or mid-melt note
-  answers worth 0 with no c (WithdrawRequestInfo::is_empty); settle_note
-  refuses one with Error::NoteEmpty. An uncredited note is exactly
-  "unknown note" -> Error::NoteUnknown.
+protocol::parse_note_info's `signature` is lnurlcash.c for the queried note,
+  as sent. Same on NoteInfoByHash. A burned or pending note answers worth 0
+  with no c (WithdrawRequestInfo::is_empty); settle_note refuses one with
+  Error::NoteEmpty. An uncredited note is exactly "unknown note" ->
+  Error::NoteUnknown.
+protocol::parse_pay_request -> PayRequestInfo { withdraw_link, mint_pubkey,
+  mint_fee, comment_allowed, .. }. is_mint(): lnurlcash and commentAllowed
+  >= 64, and then mintPubkey and fees are required. is_lightning_address():
+  lnurlcash and no commentAllowed (LUD-26) - never attach a cp1 or h to it.
+protocol::parse_mint_invoice(&Value, requested_msat, fee) -> InvoiceResult
+  { pr, verify, disposable, credit_msat }: lnurlcash.credit is REQUIRED, and
+  at least apply_mint_fee(requested, fee) and 1000 msat. Show it before
+  paying. parse_invoice is plain LUD-06.
 protocol::pay_request_request / invoice_request / verify_request + parse_*
 
 generate_note_secret() -> String    a fresh bearer preimage, 32 bytes hex
 hash_k1(k1) -> Result<String>       a bearer note's h = sha256(preimage): its
-  cp1 short form, what goes out as p1/p2. NOT the note's id (that is hex(Q)).
+  cp1 short form, what goes out as a p. NOT the note's id (that is hex(Q)).
 
 ## Every note is a taproot output key Q (spend::, luds 6e865b1)
 
@@ -57,8 +83,8 @@ spend (what goes where a k1 goes) opens it:
   ck1<Q||sig>    key path, BIP-340 over the key-path sighash for one domain
   cw1<...>       script path: leaf, control block, witness
 A bearer note = leaf OP_SHA256 <h> OP_EQUAL (a8 20 <h> 87), version 0xc0,
-under the NUMS key 50929b74...3ac0. 64 hex where a cp1 goes (comment, p1,
-p2, ?p=) is h.
+under the NUMS key 50929b74...3ac0. 64 hex where a cp1 goes (comment, p,
+?p=) is h.
 Every signature signs tagged_hash("TapSighash", 0x00 || SigMsg) for input 0
 of one fixed tx: nVersion 2, prevout (tagged_hash("LNURLcash/mint", domain),
 0), one output of value 0 with an empty script, spent output (OP_1 <Q>, 0).
@@ -170,8 +196,8 @@ recover_note_ownership_pubkey(payload, domain) -> Option<NoteOwner {
 note_id_of(k1) -> Option<hex(Q)>   any spend. NOT sha256(k1) any more. Names
   the note; does not verify the spend (use check_spend)
 note_lookup_of(k1) -> Option<String>   a bearer note's h, or cp1<Q>
-Wire: any spend goes wherever a k1 does. Every output goes as p1/p2 (a cp1
-  or a bearer h); *_request_with_hash REFUSE one naming no note before
+Wire: any spend goes wherever a k1 does. Every output goes as a p (a cp1
+  or a bearer h); the swap builders REFUSE one naming no note before
   sending. mint_invoice_request_with_hash: the comment (a hash also sends h).
   Lookups go as ?p=. parse_note_info compares an echoed k1 by the note it
   names, and refuses another spend of it that fails at the queried domain.
@@ -179,27 +205,40 @@ derive_nostr_cash_seed(sk) / derive_nostr_service_root(sk, domain)   NOT
   LUD-26: the tree from a Nostr identity key, via
   HMAC-SHA256(key = sk, msg = "LNURLcash/nostr-seed"), then S from that seed
 resolve_note_input / resolve_mint_input / resolve_lnurl_input
-parse_mint_fee / apply_mint_fee / gross_up_for_mint_fee   "Mint fees: <base>,
-  <ppm>[,<address fee>]" anywhere in text/plain, values end at whitespace;
-  MintFee::address_fee_msat is LUD-26's third value (None: refuse to pay)
+Fees only when value enters (luds 9f2f8b5): swaps are free, a melt pays the
+  note's value. lnurlcash.fees = {"base_msat", "ppm"}, the same on the mint
+  payRequest and every note's withdrawRequest; a free mint is zeros.
+parse_fees(&lnurlcash) -> Option<MintFee { base_fee_msat, fee_ppm }>
+  None = missing or invalid (non-integer, negative, past 2^53, ppm >= 1e6)
+apply_mint_fee(gross, fee) = gross - base - floor(gross*ppm/1e6), whole
+  msat, NOT rounded to sats; mint_credit(gross, fee) -> None under 1000 msat
+  ("insufficient value"); gross_up_for_mint_fee(net, fee) the smallest gross
+  crediting exactly net; melt_routing_budget(value, fee) = floor(value*ppm/1e6)
+  MIN_NOTE_MSAT = 1000. No address fee is advertised: a registration's pr is
+  the quote.
 internal_transfer_request(pay_request, note_domain, k1, amount_msat) /
-  parse_internal_transfer   LUD-26: a whole note to a Lightning Address's
-  callback at the note's own mint; refused unless withdrawLink is on it
+  parse_internal_transfer   LUD-26: a form POST of amount and k1 to a
+  Lightning Address's callback at the note's own mint; refused unless the
+  payRequest is a Lightning Address (not the mint) whose withdrawLink is on
+  the note's domain. amount = the note's full value, msat included
 build_note_url / with_new_k1 / without_k1
 address_proof_message(action, domain, username, cx1) /
   address_proof_digest(action, domain, username, cx1)
 sign_address_proof(share_sk, action, domain, username, cx1) /
   verify_address_proof(signer_cx1, sig, action, domain, username, cx1)
-  messages: LNURLcash:register:<domain>:<username>:<cx1>,
-  LNURLcash:update:<domain>:<username>:<new cx1> (by the key on file),
-  LNURLcash:unregister:<domain>:<username> (cx1 None); username lowercased,
-  domain = the SERVICE's hostname; raw 64-byte BIP-340 over sha256(message)
-  by the share's own key, verified against x(P) of the signer's cx1
+  digest = BIP-340 tagged_hash("LNURLcash/<action>", message) (luds
+  139c239), messages <domain>:<username>:<cx1> for register,
+  <domain>:<username>:<new cx1> for update (by the key on file),
+  <domain>:<username> for unregister (cx1 None); address_proof_tag(action).
+  username lowercased and a-z0-9-_. only (is_valid_username), domain = the
+  SERVICE's hostname; raw 64-byte BIP-340 by the share's own key, verified
+  against x(P) of the signer's cx1
 decode_bolt11_amount_msat / is_bolt11_invoice / same_invoice
 
 client::Client::{fetch_note_info, fetch_note_info_by_hash, rotate_note,
-split_note, merge_notes, melt_note, settle_note, probe_burned_note,
-fetch_pay_request, request_invoice, fetch_invoice_verification,
+split_note, merge_notes, swap_notes, melt_note, fetch_melt_state,
+settle_note, probe_burned_note, fetch_pay_request, request_invoice,
+request_mint_invoice(&pay_request, amount, secret), fetch_invoice_verification,
 fetch_mint_address}
 
 ## Errors
@@ -219,8 +258,10 @@ Error::Unverifiable { message, new_secrets }  the mutation LANDED and a cp1
 Error::Protocol         a non-mutating response did not match the spec,
   which includes a withdrawRequest publishing no mintPubkey (unless
   require_mint_pubkey is off)
-err.is_output_in_use()  ServiceRejected("already in use"): a p1/p2 names a
-  note already outstanding or burned. Nothing burned; retry at the next index
+err.is_output_in_use()  ServiceRejected("Output already in use."): a p names
+  a note already outstanding or burned. Nothing burned; retry at the next index
+err.is_reason(errors::INSUFFICIENT_VALUE | RATE_LIMITED | TOO_MANY_K1 |
+  TOO_MANY_P)  LUD-25's fixed reasons that say nothing about a note
 
 err.is_ambiguous() and err.is_definitive() are the two questions worth asking.
 err.new_secrets() carries the secrets out of any error that could describe a
@@ -229,11 +270,10 @@ PERSIST them before anything else, then probe_burned_note.
 
 client::ClientConfig { policy, mutation_retries, .. }
   mutation_retries defaults to 1. LUD-25 requires a service to answer a
-  byte-identical retried rotate/split/merge with the original success, so a
-  lost answer is re-asked rather than given up on. NEVER a melt: it carries
-  pr, is paid asynchronously and has no replay guarantee. The request is
-  re-sent byte for byte - the replay is matched on the notes the k1s open,
-  p1, p2 and amount, so a fresh secret would make it a different mutation.
+  retried swap (same Qs, same p and amount in order) or melt (same Q, same
+  pr; same verify) with the original success, so a lost answer is re-asked
+  rather than given up on. The request is re-sent byte for byte - a fresh
+  secret would make it a different swap.
 
 ## Rules
 
@@ -257,19 +297,27 @@ client::ClientConfig { policy, mutation_retries, .. }
 cargo run --features bindgen --bin uniffi-bindgen -- generate \
   --library target/release/liblnurlcash_core.dylib --language kotlin --out-dir bindings
 
-FfiRequest { url, new_secrets, outputs }
-FfiPolicy { require_signatures = false, require_mint_pubkey = true }
-parse_note_info(body, queried_url, FfiPolicy) -> FfiWithdrawInfo (+ signature)
+FfiRequest { method: FfiMethod::{Get, Post}, url, body, new_secrets, outputs }
+  POST the body as application/x-www-form-urlencoded
+FfiPolicy { require_signatures = true, require_mint_pubkey = true }
+parse_note_info(body, queried_url, FfiPolicy) -> FfiWithdrawInfo (+ fees,
+  signature)
 parse_note_info_by_hash(body, FfiPolicy) -> FfiNoteInfoByHash
+swap_request / swap_request_with_outputs / swap_remainder
 parse_mutation(body, new_secrets, kind, outputs, FfiPolicy) -> FfiMutation
-  pass request.newSecrets AND request.outputs back: without outputs a cp1
-  output is read as a hash and its missing certificate goes unnoticed
+  { certificates, signature, change_signature, pr, verify }
+  pass request.newSecrets AND request.outputs back: without outputs the swap
+  reads as one hash output and later certificates go unchecked
+parse_pay_request -> FfiPayRequest (+ is_mint, is_lightning_address)
+parse_fees(body) / mint_credit / melt_routing_budget / parse_mint_invoice(
+  body, requested_msat, fee) -> FfiInvoice (+ credit_msat)
 sign_note_ownership(sk_hex, domain)   verify_note_signature(k1, domain, ..)
 check_note / check_note_url -> FfiNoteCheck { output_key, spend:
-  FfiSpendVerdict, certificate: FfiCertifiedOver, verified }
+  FfiSpendVerdict, signed_at, verified }
 check_spend(k1, domain) -> FfiSpendCheck; recover_note_ownership_pubkey(hex,
   domain) -> FfiNoteOwner { pubkey_x_only, legacy }
-sign_address_proof(sk0_hex, action, domain, username)
+sign_address_proof(sk_hex, action, domain, username, cx1) /
+  address_proof_digest / is_valid_username
 FfiCw1 + encode_cw1/decode_cw1/is_cw1/bearer_cw1; spend_domain_of,
   key_path_sighash, script_path_sighash, tapleaf_hash, tapbranch_hash,
   taproot_tweak, taproot_tweak_secret_key, output_key_of, bearer_note,

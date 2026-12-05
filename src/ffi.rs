@@ -24,27 +24,43 @@ use crate::{
     bolt11, cash, errors, fees, note, protocol, recoverable, secrets, signature, spend, urls,
 };
 
-/// One GET, and the secrets whose loss would destroy money.
+/// How an [`FfiRequest`] goes on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiMethod {
+    /// GET `url`.
+    Get,
+    /// POST `body` to `url` as `application/x-www-form-urlencoded`: a swap,
+    /// or a LUD-26 internal transfer. The body carries spends: follow no
+    /// redirect to another host, and keep it out of logs.
+    Post,
+}
+
+/// One request, and the secrets whose loss would destroy money.
 #[derive(Debug, uniffi::Record)]
 pub struct FfiRequest {
+    pub method: FfiMethod,
     pub url: String,
+    /// The form body of a POST, null for a GET.
+    pub body: Option<String>,
     /// Fresh preimages this request disclosed the hashes of. Persist these
     /// BEFORE performing the GET: if the answer is lost, they may be the only
     /// copies of notes the service has already minted.
     pub new_secrets: Vec<String>,
-    /// The outputs a rotate, split or merge named, exactly as sent:
-    /// `[output]` for a rotate or merge, `[output, change]` for a split, and
-    /// empty for every other request. Hand them to [`parse_mutation`] with
-    /// the response: a `cp1` output is owed a certificate whatever the
-    /// policy, and this is how the parser knows which it asked for. Not
-    /// secret.
+    /// The `p` a swap named, in order, exactly as sent, and empty for every
+    /// other request. Hand them to [`parse_mutation`] with the response: each
+    /// is owed a certificate, in the same order. Not secret.
     pub outputs: Vec<String>,
 }
 
 impl From<protocol::Request> for FfiRequest {
     fn from(request: protocol::Request) -> Self {
         FfiRequest {
+            method: match request.method {
+                protocol::Method::Get => FfiMethod::Get,
+                protocol::Method::Post => FfiMethod::Post,
+            },
             url: request.url,
+            body: request.body,
             new_secrets: request.new_secrets,
             outputs: request.outputs,
         }
@@ -56,10 +72,11 @@ impl From<protocol::Request> for FfiRequest {
 /// change something.
 #[derive(Debug, Clone, Copy, uniffi::Record)]
 pub struct FfiPolicy {
-    /// Demand a certificate for a bearer output named by its hash too. Off by
-    /// default to admit a mint running without a signer. A `cp1` output is
-    /// owed its `cs1` certificate whatever this says.
-    #[uniffi(default = false)]
+    /// Demand a certificate for a bearer output named by its hash too. On by
+    /// default, as LUD-25 requires; off admits a mint running without a
+    /// signer. A `cp1` output is owed its `cs1` certificate whatever this
+    /// says.
+    #[uniffi(default = true)]
     pub require_signatures: bool,
     /// Refuse a withdrawRequest that publishes no valid `mintPubkey`. On by
     /// default; off only for a service that publishes none.
@@ -215,12 +232,15 @@ pub struct FfiWithdrawInfo {
     pub max_withdrawable: u64,
     pub min_withdrawable: u64,
     pub default_description: Option<String>,
+    /// `lnurlcash.mintPubkey`.
     pub mint_pubkey: Option<String>,
+    /// `lnurlcash.fees`, the same as the mint payRequest's.
+    pub fees: FfiMintFee,
     /// LUD-19 `payLink` to the mint payRequest.
     pub pay_link: String,
-    /// `c`: the service's `cs1` for the queried note, as sent and
+    /// `lnurlcash.c`: the service's `cs1` for the queried note, as sent and
     /// unverified. Check it with [`check_note`]. Absent for a note worth 0,
-    /// which is burned or has a melt in flight.
+    /// which is burned or pending.
     pub signature: Option<String>,
 }
 
@@ -232,10 +252,13 @@ pub struct FfiNoteInfoByHash {
     pub max_withdrawable: u64,
     pub min_withdrawable: u64,
     pub default_description: Option<String>,
+    /// `lnurlcash.mintPubkey`.
     pub mint_pubkey: Option<String>,
+    /// `lnurlcash.fees`, the same as the mint payRequest's.
+    pub fees: FfiMintFee,
     /// LUD-19 `payLink` to the mint payRequest.
     pub pay_link: String,
-    /// `c`, as sent and unverified. Check it with
+    /// `lnurlcash.c`, as sent and unverified. Check it with
     /// [`check_note_certificate`] against what was looked up. Absent for a
     /// note worth 0.
     pub signature: Option<String>,
@@ -259,13 +282,11 @@ pub struct FfiMintAddress {
     pub outstanding_notes_msat: Option<u64>,
 }
 
-#[derive(Debug, uniffi::Record)]
+/// `lnurlcash.fees`: `base_msat` and `ppm`.
+#[derive(Debug, Clone, Copy, uniffi::Record)]
 pub struct FfiMintFee {
     pub base_fee_msat: u64,
     pub fee_ppm: u64,
-    /// LUD-26's fee per Lightning Address registration. Null when not
-    /// advertised: refuse to pay a registration invoice then.
-    pub address_fee_msat: Option<u64>,
 }
 
 #[derive(Debug, uniffi::Record)]
@@ -274,15 +295,22 @@ pub struct FfiPayRequest {
     pub min_sendable: u64,
     pub max_sendable: u64,
     pub metadata: String,
+    /// `lnurlcash.withdrawLink`.
     pub withdraw_link: Option<String>,
+    /// `lnurlcash.mintPubkey`.
     pub mint_pubkey: Option<String>,
+    /// `lnurlcash.fees`: always present on a mint payRequest.
     pub mint_fee: Option<FfiMintFee>,
-    /// LUD-12's field, and LUD-25's minting capability: a mint must allow the
-    /// 64 characters the output commitment needs.
+    /// LUD-12's field: with `lnurlcash`, at least 64 makes a mint payRequest
+    /// and none a LUD-26 Lightning Address.
     pub comment_allowed: Option<u64>,
     /// Additive ForgeSworn extension, never a substitute for the comment.
     pub mint_to_hash: bool,
-    /// Whether this SERVICE can mint a current-draft note at all.
+    /// A mint payRequest: paying it with `comment = cp1<Q>` mints a note.
+    pub is_mint: bool,
+    /// A LUD-26 Lightning Address: never attach a `cp1` or `h` to it.
+    pub is_lightning_address: bool,
+    /// The old name of `is_mint`.
     pub names_mint_output: bool,
 }
 
@@ -291,6 +319,9 @@ pub struct FfiInvoice {
     pub pr: String,
     pub verify: Option<String>,
     pub disposable: bool,
+    /// `lnurlcash.credit`: what a mint invoice's note will be worth. Always
+    /// present from [`parse_mint_invoice`]; show it before paying.
+    pub credit_msat: Option<u64>,
 }
 
 #[derive(Debug, uniffi::Record)]
@@ -327,10 +358,13 @@ impl From<FfiMutationKind> for protocol::MutationKind {
 
 #[derive(Debug, uniffi::Record)]
 pub struct FfiMutation {
-    /// The `cs1` for the first output. Always present for a `cp1` output; for
-    /// a bearer output named by its hash, null from a mint with no signer.
+    /// `c`: one `cs1` per output, the i-th for the i-th `p`; empty for a
+    /// melt. A null entry only from a mint with no signer, under a policy
+    /// that does not require signatures.
+    pub certificates: Vec<Option<String>>,
+    /// The first output's certificate.
     pub signature: Option<String>,
-    /// The same for a split's change.
+    /// A two-way split's change: the last output's, when there are several.
     pub change_signature: Option<String>,
     pub pr: Option<String>,
     pub verify: Option<String>,
@@ -346,7 +380,7 @@ pub fn generate_note_secret() -> String {
 }
 
 /// A bearer note's hash `h = sha256(preimage)`: its `cp1` short form, what a
-/// mutation discloses as `p1`/`p2`. Not the note's id, which is `hex(Q)`
+/// swap discloses as a `p`. Not the note's id, which is `hex(Q)`
 /// (see [`note_id_of`]).
 #[uniffi::export]
 pub fn hash_k1(k1: &str) -> FfiResult<String> {
@@ -1046,9 +1080,33 @@ pub fn sign_note_ownership(secret_key_hex: &str, domain: &str) -> FfiResult<Stri
     )?))
 }
 
-/// A register, update or unregister proof by a share's own key, bound to the
-/// service's `domain`, the lowercased username and, for register and update,
-/// the `cx1` put on file, as raw 64-byte BIP-340 signature hex.
+/// Whether `username` is a LUD-16 username LUD-26 registers: `a-z0-9-_.`.
+#[uniffi::export]
+pub fn is_valid_username(username: &str) -> bool {
+    signature::is_valid_username(username)
+}
+
+/// The 32-byte digest an address proof signs, hex: BIP-340's
+/// `tagged_hash("LNURLcash/<action>", domain:username[:cx1])`.
+#[uniffi::export]
+pub fn address_proof_digest(
+    action: &str,
+    domain: &str,
+    username: &str,
+    cx1: Option<String>,
+) -> FfiResult<String> {
+    Ok(hex::encode(signature::address_proof_digest(
+        action,
+        domain,
+        username,
+        cx1.as_deref(),
+    )?))
+}
+
+/// A register, update or unregister proof by a share's own key over a BIP-340
+/// tagged hash bound to the service's `domain`, the lowercased username and,
+/// for register and update, the `cx1` put on file, as raw 64-byte BIP-340
+/// signature hex.
 #[uniffi::export]
 pub fn sign_address_proof(
     share_secret_key_hex: &str,
@@ -1246,9 +1304,34 @@ pub fn without_k1(url: &str, amount_msat: u64, signature: Option<String>) -> Opt
 
 // ---- fees ----
 
+/// `lnurlcash.fees` off a response body (a mint payRequest or a note's
+/// withdrawRequest). Null when it is missing or invalid, which a SERVICE
+/// that MUST advertise fees never sends; a free mint is zeros.
 #[uniffi::export]
-pub fn parse_mint_fee(metadata: &str) -> Option<FfiMintFee> {
-    fees::parse_mint_fee(metadata).map(Into::into)
+pub fn parse_fees(body: &str) -> Option<FfiMintFee> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    fees::parse_fees(value.get("lnurlcash")?).map(Into::into)
+}
+
+/// What a mint of `gross_msat` credits under `fee`, or null where the
+/// service would refuse it `insufficient value` (under 1000 msat).
+#[uniffi::export]
+pub fn mint_credit(gross_msat: u64, fee: FfiMintFee) -> Option<u64> {
+    fees::mint_credit(gross_msat, fee.into())
+}
+
+/// What a melt of a note worth `value_msat` may spend on routing before the
+/// service fails it: `floor(value * ppm / 1e6)`.
+#[uniffi::export]
+pub fn melt_routing_budget(value_msat: u64, fee: FfiMintFee) -> u64 {
+    fees::melt_routing_budget(value_msat, fee.into())
+}
+
+/// What a swap's last output will be worth, or null where the service would
+/// refuse it `insufficient value`.
+#[uniffi::export]
+pub fn swap_remainder(value_in_msat: u64, amounts_msat: Vec<u64>) -> Option<u64> {
+    protocol::swap_remainder(value_in_msat, &amounts_msat)
 }
 
 #[uniffi::export]
@@ -1271,7 +1354,6 @@ impl From<FfiMintFee> for fees::MintFee {
         fees::MintFee {
             base_fee_msat: fee.base_fee_msat,
             fee_ppm: fee.fee_ppm,
-            address_fee_msat: fee.address_fee_msat,
         }
     }
 }
@@ -1281,7 +1363,6 @@ impl From<fees::MintFee> for FfiMintFee {
         FfiMintFee {
             base_fee_msat: fee.base_fee_msat,
             fee_ppm: fee.fee_ppm,
-            address_fee_msat: fee.address_fee_msat,
         }
     }
 }
@@ -1358,9 +1439,10 @@ pub fn melt_request(callback: &str, k1: &str, pr: &str) -> FfiResult<FfiRequest>
     Ok(protocol::melt_request(callback, k1, pr)?.into())
 }
 
-/// LUD-26's internal transfer: send a whole note to a Lightning Address at
-/// the note's own mint. `pay_request_body` is the address's payRequest JSON;
-/// refused unless its `withdrawLink` is on `note_domain`.
+/// LUD-26's internal transfer, a POST: send a whole note to a Lightning
+/// Address at the note's own mint. `pay_request_body` is the address's
+/// payRequest JSON; refused unless it is a Lightning Address, not the mint
+/// payRequest, whose `lnurlcash.withdrawLink` is on `note_domain`.
 #[uniffi::export]
 pub fn internal_transfer_request(
     pay_request_body: &str,
@@ -1377,6 +1459,34 @@ pub fn internal_transfer_request(
 #[uniffi::export]
 pub fn parse_internal_transfer(body: &str) -> FfiResult<()> {
     Ok(protocol::parse_internal_transfer(&parse_body(body)?)?)
+}
+
+/// Any swap, a POST: burn every note in `k1s` and mint one bearer note per
+/// secret in `new_secrets`, each but the last worth its amount in
+/// `amounts_msat` (one fewer than secrets) and the last the rest. The secrets
+/// are generated by the CALLER and come back on the request: persist them
+/// before sending.
+#[uniffi::export]
+pub fn swap_request(
+    callback: &str,
+    k1s: Vec<String>,
+    new_secrets: Vec<String>,
+    amounts_msat: Vec<u64>,
+) -> FfiResult<FfiRequest> {
+    Ok(protocol::swap_request(callback, &k1s, &new_secrets, &amounts_msat)?.into())
+}
+
+/// Any swap into outputs the caller already holds: each a `cp1` or a bearer
+/// note's hash. The request carries no secrets, because this crate never
+/// saw one - persist whatever stands behind each output BEFORE sending.
+#[uniffi::export]
+pub fn swap_request_with_outputs(
+    callback: &str,
+    k1s: Vec<String>,
+    outputs: Vec<String>,
+    amounts_msat: Vec<u64>,
+) -> FfiResult<FfiRequest> {
+    Ok(protocol::swap_request_with_outputs(callback, &k1s, &outputs, &amounts_msat)?.into())
 }
 
 /// Rotate. `new_secret` is generated by the CALLER - use
@@ -1403,16 +1513,16 @@ pub fn merge_request(callback: &str, k1s: Vec<String>, new_secret: &str) -> FfiR
 }
 
 /// Rotate into an output the caller already holds: a `cp1`, or a bearer
-/// note's hash, sent as `p1`. The request carries no secrets, because this
-/// crate never saw one - persist whatever stands behind `h` BEFORE the GET.
+/// note's hash, sent as `p`. The request carries no secrets, because this
+/// crate never saw one - persist whatever stands behind `h` BEFORE sending.
 /// Refused before sending unless `h` names a note.
 #[uniffi::export]
 pub fn rotate_request_with_hash(callback: &str, k1: &str, h: &str) -> FfiResult<FfiRequest> {
     Ok(protocol::rotate_request_with_hash(callback, k1, h)?.into())
 }
 
-/// As [`rotate_request_with_hash`], for a split: `h` goes as `p1` and `h2`
-/// as `p2`, each a `cp1` or a bearer note's hash.
+/// As [`rotate_request_with_hash`], for a split: `h` is worth `amount_msat`
+/// and `h2` the rest, each a `cp1` or a bearer note's hash.
 #[uniffi::export]
 pub fn split_request_with_hash(
     callback: &str,
@@ -1450,6 +1560,7 @@ pub fn parse_note_info(
         min_withdrawable: info.min_withdrawable,
         default_description: info.default_description,
         mint_pubkey: info.mint_pubkey,
+        fees: info.fees.into(),
         pay_link: info.pay_link,
         signature: info.signature,
     })
@@ -1466,6 +1577,7 @@ pub fn parse_note_info_by_hash(body: &str, policy: FfiPolicy) -> FfiResult<FfiNo
         min_withdrawable: info.min_withdrawable,
         default_description: info.default_description,
         mint_pubkey: info.mint_pubkey,
+        fees: info.fees.into(),
         pay_link: info.pay_link,
         signature: info.signature,
     })
@@ -1498,7 +1610,8 @@ pub fn parse_pay_request(body: &str) -> FfiResult<FfiPayRequest> {
     let value = parse_body(body)?;
     let info = protocol::parse_pay_request(&value)?;
     // Computed before the struct literal moves `info` field by field.
-    let names_mint_output = info.names_mint_output();
+    let is_mint = info.is_mint();
+    let is_lightning_address = info.is_lightning_address();
     Ok(FfiPayRequest {
         callback: info.callback,
         min_sendable: info.min_sendable,
@@ -1506,22 +1619,43 @@ pub fn parse_pay_request(body: &str) -> FfiResult<FfiPayRequest> {
         metadata: info.metadata,
         withdraw_link: info.withdraw_link,
         mint_pubkey: info.mint_pubkey,
-        names_mint_output,
+        is_mint,
+        is_lightning_address,
+        names_mint_output: is_mint,
         mint_fee: info.mint_fee.map(Into::into),
         comment_allowed: info.comment_allowed,
         mint_to_hash: info.mint_to_hash,
     })
 }
 
+impl From<protocol::InvoiceResult> for FfiInvoice {
+    fn from(invoice: protocol::InvoiceResult) -> Self {
+        FfiInvoice {
+            pr: invoice.pr,
+            verify: invoice.verify,
+            disposable: invoice.disposable,
+            credit_msat: invoice.credit_msat,
+        }
+    }
+}
+
+/// A plain LUD-06 invoice. For a mint invoice, use [`parse_mint_invoice`].
 #[uniffi::export]
 pub fn parse_invoice(body: &str, requested_msat: u64) -> FfiResult<FfiInvoice> {
     let value = parse_body(body)?;
-    let invoice = protocol::parse_invoice(&value, requested_msat)?;
-    Ok(FfiInvoice {
-        pr: invoice.pr,
-        verify: invoice.verify,
-        disposable: invoice.disposable,
-    })
+    Ok(protocol::parse_invoice(&value, requested_msat)?.into())
+}
+
+/// A mint invoice, held to the `lnurlcash.credit` it quotes: at least what
+/// `fee` (the payRequest's `lnurlcash.fees`) gives, never under 1000 msat.
+#[uniffi::export]
+pub fn parse_mint_invoice(
+    body: &str,
+    requested_msat: u64,
+    fee: FfiMintFee,
+) -> FfiResult<FfiInvoice> {
+    let value = parse_body(body)?;
+    Ok(protocol::parse_mint_invoice(&value, requested_msat, fee.into())?.into())
 }
 
 #[uniffi::export]
@@ -1542,7 +1676,8 @@ pub enum FfiMeltState {
     InFlight,
     /// Settled, the note burned; the preimage is the receipt.
     Settled { preimage: Option<String> },
-    /// Failed, and the note is outstanding again (LUD-21 `Not found`).
+    /// Failed, and the note is outstanding again: the `verify` answered an
+    /// error. Confirm by looking the note up.
     Failed,
 }
 
@@ -1563,12 +1698,12 @@ pub fn parse_melt_verify(body: &str) -> FfiResult<FfiMeltState> {
 /// unknown, they come back attached to the error, so nothing can lose them
 /// between the call and the catch.
 ///
-/// Pass the request's `outputs` too. A `cp1` output that comes back without
-/// its certificate is [`LnurlcashError::Unverifiable`] whatever the policy
-/// says; a bearer output named by its hash may come back with its signature
-/// null, unless `policy.require_signatures` asks for one. An output missing
-/// from `outputs` is read as a hash, so leaving them out quietly drops the
-/// `cp1` check.
+/// Pass the request's `outputs` too: a swap answers one certificate per
+/// output in `c`, in order. A `cp1` output that comes back without its
+/// certificate is [`LnurlcashError::Unverifiable`] whatever the policy says;
+/// a bearer output named by its hash too, unless `policy.require_signatures`
+/// is turned off. Leaving `outputs` out reads the swap as having one hash
+/// output, which drops the `cp1` check and every certificate after the first.
 #[uniffi::export]
 pub fn parse_mutation(
     body: &str,
@@ -1589,8 +1724,9 @@ pub fn parse_mutation(
     };
     match protocol::parse_mutation(&value, kind.into(), &outputs, policy.into()) {
         Ok(response) => Ok(FfiMutation {
-            signature: response.signature,
-            change_signature: response.change_signature,
+            signature: response.signature().map(str::to_string),
+            change_signature: response.change_signature().map(str::to_string),
+            certificates: response.certificates,
             pr: response.pr,
             verify: response.verify,
         }),

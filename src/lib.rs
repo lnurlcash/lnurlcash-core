@@ -16,15 +16,15 @@
 //! spend opens it: a 64-hex preimage (the plain bearer note), a `ck1` (its
 //! key path) or a `cw1` (a leaf of its script tree). See [`spend`].
 //!
-//! Every mutating operation is a GET on the `callback` from that
-//! withdrawRequest, naming each resulting note by its `cp1` or, for a bearer
-//! note, its hash `h`:
+//! A melt is LUD-03's GET on the `callback` from that withdrawRequest; every
+//! other mutation is a swap, a form POST to it naming each resulting note by
+//! its `cp1` or, for a bearer note, its hash `h`:
 //!
 //! ```text
-//! callback?k1=X&pr=<bolt11>                  melt
-//! callback?k1=X&p1=<h or cp1>                rotate
-//! callback?k1=X&amount=<msat>&p1=..&p2=..    split
-//! callback?k1=X&k1=Y&p1=<h or cp1>           merge
+//! GET  callback?k1=X&pr=<bolt11>                      melt
+//! POST callback  k1=X&p=<h or cp1>                    rotate
+//! POST callback  k1=X&p=..&amount=<msat>&p=..         split
+//! POST callback  k1=X&k1=Y&p=<h or cp1>               merge
 //! ```
 //!
 //! # What this crate is for
@@ -73,24 +73,26 @@ pub mod urls;
 pub use bolt11::{decode_bolt11_amount_msat, is_bolt11_invoice, same_invoice};
 pub use errors::{classify_note_error, Error, Result};
 pub use fees::{
-    apply_mint_fee, describe_mint_fee, format_fee_percent, gross_up_for_mint_fee, parse_mint_fee,
-    MintFee,
+    apply_mint_fee, describe_mint_fee, format_fee_percent, gross_up_for_mint_fee,
+    melt_routing_budget, mint_credit, parse_fees, MintFee, MIN_NOTE_MSAT,
 };
 pub use note::{
     build_note_url, check_note_url, is_valid_note_input, note_declared_amount, note_k1,
     note_signature, resolve_note_input, with_new_k1, without_k1,
 };
 pub use protocol::{
-    InvoiceResult, MeltState, MintAddressInfo, MutationResponse, PayRequestInfo, Request,
-    VerifyResult, WithdrawRequestInfo, MINT_COMMENT_LENGTH,
+    melt_bounds, swap_remainder, InvoiceResult, MeltState, Method, MintAddressInfo,
+    MutationResponse, PayRequestInfo, Request, VerifyResult, WithdrawRequestInfo,
+    MINT_COMMENT_LENGTH,
 };
 pub use recoverable::{note_id_of, note_lookup_of};
 pub use secrets::{generate_note_secret, hash_k1, is_preimage};
 pub use signature::{
-    address_proof_digest, address_proof_message, check_note, check_note_certificate,
-    note_signature_digest, note_signature_digest_for_hash, note_signature_message,
-    note_signature_message_for_hash, sign_address_proof, verify_address_proof,
-    verify_note_signature, verify_note_signature_hash, NoteCheck,
+    address_proof_digest, address_proof_message, address_proof_tag, check_note,
+    check_note_certificate, is_valid_username, note_signature_digest,
+    note_signature_digest_for_hash, note_signature_message, note_signature_message_for_hash,
+    sign_address_proof, verify_address_proof, verify_note_signature, verify_note_signature_hash,
+    NoteCheck,
 };
 pub use spend::{
     check_spend, decode_note, decode_spend, spend_domain_of, SpendCheck, SpendVerdict,

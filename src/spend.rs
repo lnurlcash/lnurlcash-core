@@ -377,7 +377,7 @@ fn hex32(value: &str) -> Option<[u8; 32]> {
     hex::decode(value.trim()).ok()?.try_into().ok()
 }
 
-/// The `Q` of whatever goes where a `cp1` goes (a mint comment, `p1`/`p2`,
+/// The `Q` of whatever goes where a `cp1` goes (a mint comment, a swap's `p`,
 /// `?p=`): a `cp1` whose key is a point, or a bearer note's 64-hex `h`.
 pub fn decode_note(value: &str) -> Option<[u8; 32]> {
     match hex32(value) {

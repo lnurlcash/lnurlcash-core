@@ -9,7 +9,7 @@ use crate::errors::{Error, Result};
 type HmacSha256 = Hmac<Sha256>;
 
 /// A bearer note's hash `h = sha256(preimage)`: its `cp1` short form, what a
-/// WALLET discloses as `p1`/`p2` on a rotate, split or merge or as a mint
+/// WALLET discloses as a `p` on a swap or as a mint
 /// comment. Never the preimage itself.
 ///
 /// Not the note's id: a SERVICE stores, burns and certifies the note under

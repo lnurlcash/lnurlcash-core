@@ -1,87 +1,57 @@
-//! LUD-25 mint fees (optional), and LUD-26's address fee.
+//! LUD-25 mint fees.
 //!
-//! A SERVICE signals what it withholds on minting with a
-//! `Mint fees: <base_fee_msat>,<fee_ppm>` token anywhere in its payRequest's
-//! `text/plain` metadata entry, so a WALLET can warn the payer up front that
-//! the note they end up holding is worth less than the invoice they paid. The
-//! values are plain base-10 integers separated by commas, ending at
-//! whitespace or the end of the entry. A third value is LUD-26's address fee,
-//! what registering one Lightning Address costs. A SERVICE without the token
-//! is fee-free, not unknown.
+//! A SERVICE charges fees only when value enters it (luds `9f2f8b5`): a mint
+//! credits less than the invoice, while swaps are free and a melt pays the
+//! note's value. It advertises what a mint withholds as
+//! `lnurlcash.fees = {"base_msat": number, "ppm": number}`, the same in its
+//! mint `payRequest` and its `withdrawRequest` (luds `3751008`), and quotes
+//! with every mint invoice the `credit` the note will hold. The advertisement
+//! is what a WALLET estimates with before it asks for an invoice; the quote is
+//! what it gets.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MintFee {
     pub base_fee_msat: u64,
     pub fee_ppm: u64,
-    /// LUD-26's third value: the fee per Lightning Address registration.
-    /// `None` when it is not advertised, or does not parse; either way a
-    /// WALLET should refuse to pay a registration invoice it was not told
-    /// about.
-    #[serde(default)]
-    pub address_fee_msat: Option<u64>,
 }
 
-const TOKEN: &str = "Mint fees:";
+/// The smallest note there is: a mint, or a swap's last `p`, that would credit
+/// less is refused `insufficient value` (luds `67fbf61`).
+pub const MIN_NOTE_MSAT: u64 = 1000;
 
 // Above 2^53 most languages lose integer precision, and a fee read wrong is
 // worse than no fee: refuse it rather than estimate with a mangled value.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
-fn value_of(text: &str) -> Option<u64> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse::<u64>()
-        .ok()
-        .filter(|value| *value <= MAX_SAFE_INTEGER)
+/// A whole, non-negative, safe JSON integer. `1000.5`, `"1000"`, `-1` and
+/// anything past 2^53 are not one.
+fn whole_msat(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|value| *value <= MAX_SAFE_INTEGER)
 }
 
-// The token's values: after "Mint fees:" and any spaces, up to the next
-// whitespace. `None` when the first two do not parse, which LUD-25 calls an
-// unknown fee: a WALLET relies on maxWithdrawable alone.
-fn parse_token(text: &str) -> Option<MintFee> {
-    let at = text.find(TOKEN)?;
-    let rest = text[at + TOKEN.len()..].trim_start();
-    let values = rest.split(char::is_whitespace).next().unwrap_or_default();
-    let mut parts = values.split(',');
-    let base_fee_msat = value_of(parts.next()?)?;
-    let fee_ppm = value_of(parts.next()?)?;
-    // A fee of 100% or more can never net anything. Refusing it here is also
-    // what keeps gross_up_for_mint_fee's search bounded, so a SERVICE cannot
-    // stall a caller simply by advertising one.
+/// Read `fees` off a response's `lnurlcash` object, the mint `payRequest`'s or
+/// a note's `withdrawRequest`'s. `None` when there is no `lnurlcash`, no
+/// `fees`, or one that is not two whole millisatoshi amounts with `ppm` under
+/// a million. A SERVICE MUST advertise fees, so `None` is a broken mint, never
+/// a free one: a free one says `{"base_msat": 0, "ppm": 0}`. Keys it does not
+/// know are ignored.
+pub fn parse_fees(lnurlcash: &Value) -> Option<MintFee> {
+    let fees = lnurlcash.get("fees")?;
+    let base_fee_msat = whole_msat(fees.get("base_msat")?)?;
+    let fee_ppm = whole_msat(fees.get("ppm")?)?;
+    // A fee of 100% or more can never credit anything. Refusing it here is
+    // also what keeps gross_up_for_mint_fee's search bounded, so a SERVICE
+    // cannot stall a caller simply by advertising one.
     if fee_ppm >= 1_000_000 {
         return None;
     }
-    // base_fee_msat MUST be a multiple of 1000 (luds fd80cdd): a sub-satoshi
-    // base cannot come out of a whole-satoshi credit, so the fee is unknown.
-    if base_fee_msat % 1000 != 0 {
-        return None;
-    }
-    let address_fee_msat = parts.next().and_then(value_of);
     Some(MintFee {
         base_fee_msat,
         fee_ppm,
-        address_fee_msat,
     })
-}
-
-/// The first parseable `Mint fees` token in a payRequest's `text/plain`
-/// entries. `None` when there is none, which is fee-free, when it does not
-/// parse, which is a fee the WALLET does not know, and when every value is
-/// zero, so a caller never has to special-case a fee that withholds nothing.
-pub fn parse_mint_fee(metadata: &str) -> Option<MintFee> {
-    let entries: Vec<Vec<serde_json::Value>> = serde_json::from_str(metadata).ok()?;
-    let fee = entries
-        .iter()
-        .filter(|entry| entry.first().and_then(|v| v.as_str()) == Some("text/plain"))
-        .filter_map(|entry| entry.get(1).and_then(|v| v.as_str()))
-        .find_map(parse_token)?;
-    if fee.base_fee_msat == 0 && fee.fee_ppm == 0 && fee.address_fee_msat.unwrap_or(0) == 0 {
-        return None;
-    }
-    Some(fee)
 }
 
 /// `floor(gross * ppm / 1_000_000)`, computed so it cannot overflow.
@@ -93,32 +63,40 @@ pub fn parse_mint_fee(metadata: &str) -> Option<MintFee> {
 ///
 /// This is the single most likely thing for a port of this crate to get wrong,
 /// because a naive version passes every small test.
-fn proportional_fee(gross_msat: u64, fee_ppm: u64) -> u64 {
+pub fn proportional_fee(gross_msat: u64, fee_ppm: u64) -> u64 {
     (gross_msat / 1_000_000) * fee_ppm + ((gross_msat % 1_000_000) * fee_ppm) / 1_000_000
 }
 
-/// What a SERVICE is expected to credit after withholding its advertised fee:
-/// `gross - base - floor(gross * ppm / 1e6)`, rounded down to whole satoshis
-/// (luds fd80cdd). Only ever an estimate to show before paying: the
-/// authoritative value is whatever the informational GET reports once the
-/// note is claimed.
+/// What the advertised fee leaves of a mint of `gross_msat`:
+/// `gross - base - floor(gross * ppm / 1e6)`, in whole millisatoshis (luds
+/// `67fbf61`; it is no longer rounded to satoshis). Saturates at 0.
+///
+/// The least a mint invoice may quote: a SERVICE MAY quote a higher `credit`,
+/// never a lower one, and what it quotes is what the note is worth. Below
+/// [`MIN_NOTE_MSAT`] the SERVICE refuses the mint `insufficient value`;
+/// [`mint_credit`] says so.
 pub fn apply_mint_fee(gross_msat: u64, fee: MintFee) -> u64 {
-    let net = gross_msat
+    gross_msat
         .saturating_sub(fee.base_fee_msat)
-        .saturating_sub(proportional_fee(gross_msat, fee.fee_ppm));
-    net / 1000 * 1000
+        .saturating_sub(proportional_fee(gross_msat, fee.fee_ppm))
 }
 
-/// The SMALLEST invoice amount whose note nets at least `net_msat` after the
-/// fee; exactly `net_msat` when that is whole satoshis.
+/// [`apply_mint_fee`], or `None` where the SERVICE would refuse the mint
+/// `insufficient value` because the note would be worth under
+/// [`MIN_NOTE_MSAT`]. Ask for no invoice then.
+pub fn mint_credit(gross_msat: u64, fee: MintFee) -> Option<u64> {
+    Some(apply_mint_fee(gross_msat, fee)).filter(|credit| *credit >= MIN_NOTE_MSAT)
+}
+
+/// The SMALLEST invoice amount whose note is credited at least `net_msat`
+/// under the advertised fee, which credits exactly `net_msat`.
 ///
-/// [`apply_mint_fee`] is non-decreasing in gross (before rounding it grows by
-/// 0 or 1 per msat, since ppm is below 1_000_000, and rounding down keeps it
-/// monotone), so the minimal such gross exists and binary search finds it
-/// exactly. The tempting alternative - estimate linearly, then walk one msat at
-/// a time - is both unbounded and wrong at the edge: at 999_999 ppm the walk is
-/// roughly a million steps, so any guard on it returns a non-minimal answer,
-/// and the SERVICE picks the fee.
+/// [`apply_mint_fee`] is non-decreasing in gross (it grows by 0 or 1 per
+/// msat, since ppm is below 1_000_000), so the minimal such gross exists and
+/// binary search finds it exactly. The tempting alternative - estimate
+/// linearly, then walk one msat at a time - is both unbounded and wrong at the
+/// edge: at 999_999 ppm the walk is roughly a million steps, so any guard on
+/// it returns a non-minimal answer, and the SERVICE picks the fee.
 pub fn gross_up_for_mint_fee(net_msat: u64, fee: MintFee) -> u64 {
     if net_msat == 0 {
         return 0;
@@ -144,6 +122,15 @@ pub fn gross_up_for_mint_fee(net_msat: u64, fee: MintFee) -> u64 {
     lo
 }
 
+/// What a melt may spend on routing before the SERVICE fails it, at the
+/// `ppm` the note's `withdrawRequest` advertises:
+/// `floor(value * ppm / 1_000_000)`. `base_msat` is never spent on routing.
+/// A WALLET melting into an invoice whose route costs more should expect the
+/// melt to fail, which restores the note.
+pub fn melt_routing_budget(value_msat: u64, fee: MintFee) -> u64 {
+    proportional_fee(value_msat, fee.fee_ppm)
+}
+
 /// ppm is parts per million: /10_000 for a percent, then trim the trailing
 /// zeros (2000 ppm -> "0.2000" -> "0.2")
 pub fn format_fee_percent(ppm: u64) -> String {
@@ -156,10 +143,16 @@ pub fn format_fee_percent(ppm: u64) -> String {
     }
 }
 
+/// `"1 sat flat + 0.2% of the amount paid"`, or `""` for a free mint. A
+/// base fee with a msat remainder is shown in msat.
 pub fn describe_mint_fee(fee: MintFee) -> String {
     let mut parts = Vec::new();
     if fee.base_fee_msat > 0 {
-        parts.push(format!("{} sat flat", (fee.base_fee_msat + 500) / 1000));
+        parts.push(if fee.base_fee_msat % 1000 == 0 {
+            format!("{} sat flat", fee.base_fee_msat / 1000)
+        } else {
+            format!("{} msat flat", fee.base_fee_msat)
+        });
     }
     if fee.fee_ppm > 0 {
         parts.push(format!(
@@ -168,4 +161,48 @@ pub fn describe_mint_fee(fee: MintFee) -> String {
         ));
     }
     parts.join(" + ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_free_mint_is_a_fee_not_an_absence() {
+        assert_eq!(
+            parse_fees(&json!({"fees": {"base_msat": 0, "ppm": 0}})),
+            Some(MintFee {
+                base_fee_msat: 0,
+                fee_ppm: 0
+            })
+        );
+        assert_eq!(parse_fees(&json!({})), None);
+        assert_eq!(parse_fees(&Value::Null), None);
+    }
+
+    #[test]
+    fn a_mint_under_a_satoshi_of_credit_is_refused() {
+        let fee = MintFee {
+            base_fee_msat: 1000,
+            fee_ppm: 0,
+        };
+        assert_eq!(mint_credit(1999, fee), None);
+        assert_eq!(mint_credit(2000, fee), Some(1000));
+        assert_eq!(mint_credit(2001, fee), Some(1001));
+    }
+
+    #[test]
+    fn describes_a_base_fee_in_the_unit_it_is_in() {
+        let fee = |base_fee_msat, fee_ppm| MintFee {
+            base_fee_msat,
+            fee_ppm,
+        };
+        assert_eq!(
+            describe_mint_fee(fee(1000, 2000)),
+            "1 sat flat + 0.2% of the amount paid"
+        );
+        assert_eq!(describe_mint_fee(fee(500, 0)), "500 msat flat");
+        assert_eq!(describe_mint_fee(fee(0, 0)), "");
+    }
 }

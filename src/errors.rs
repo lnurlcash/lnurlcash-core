@@ -25,9 +25,22 @@
 
 use thiserror::Error;
 
-/// The reason LUD-25 fixes for a `p1`/`p2` naming a note already outstanding
-/// or burned.
+/// The reason LUD-25 fixes for a swap's `p` or a mint `comment` naming a note
+/// already outstanding or burned, and for a spend of a burned note.
 pub const OUTPUT_IN_USE: &str = "already in use";
+
+/// The reason LUD-25 fixes for a mint, or a swap's last `p`, that would credit
+/// under 1000 msat (luds `67fbf61`). Nothing was burned or invoiced.
+pub const INSUFFICIENT_VALUE: &str = "insufficient value";
+
+/// The reason LUD-25 lets a SERVICE answer any request with, changing no
+/// state: retry later.
+pub const RATE_LIMITED: &str = "rate limited";
+
+/// The reasons LUD-25 fixes for a swap carrying more `k1` or `p` than the
+/// SERVICE accepts: retry with fewer, in batches.
+pub const TOO_MANY_K1: &str = "too many k1";
+pub const TOO_MANY_P: &str = "too many p";
 
 /// The reason LUD-25 fixes for a note the SERVICE never credited (luds
 /// `fd80cdd`), at the informational GET and the callback.
@@ -88,9 +101,9 @@ pub enum Error {
         new_secrets: Vec<String>,
     },
 
-    /// The SERVICE confirmed a rotate, split or merge with `{"status":"OK"}`
-    /// but returned no `cs1` certificate for a `cp1` output, which is only
-    /// worth naming by its key if it can be checked offline. The mutation
+    /// The SERVICE confirmed a swap with `{"status":"OK"}` but its `c` holds
+    /// no `cs1` certificate for an output it owes one, so the note cannot be
+    /// checked offline. The mutation
     /// LANDED. The note exists, at the key or hash the caller disclosed, and
     /// whatever stands behind it is the only key to that value anywhere.
     ///
@@ -103,7 +116,8 @@ pub enum Error {
     /// Raised for a `cp1` output whatever the policy says, and for a bearer
     /// output named by its hash only when
     /// [`crate::protocol::Policy::require_signatures`] asks for its
-    /// certificate. The tolerant default admits a mint with no signer.
+    /// certificate, as it does by default; turning it off admits a mint with
+    /// no signer.
     #[error("{message}")]
     Unverifiable {
         message: String,
@@ -218,6 +232,13 @@ impl Error {
         }
     }
 
+    /// Whether the SERVICE refused with one of LUD-25's fixed reasons, exactly
+    /// (`insufficient value`, `rate limited`, `too many k1`, `too many p`).
+    /// These say nothing about any note: nothing was burned or minted.
+    pub fn is_reason(&self, fixed: &str) -> bool {
+        matches!(self, Error::ServiceRejected(reason) if reason.trim().eq_ignore_ascii_case(fixed))
+    }
+
     /// Whether the SERVICE definitively refused. The operation did not happen.
     pub fn is_definitive(&self) -> bool {
         matches!(
@@ -244,7 +265,7 @@ impl Error {
 /// informational GET. A burned note no longer errors at the informational
 /// GET: it answers worth 0 (see [`Error::NoteEmpty`]). Every caller of this
 /// is asking about a note being spent, so that exact reason is
-/// [`Error::NoteSpent`]. The same reason also refuses a `p1`/`p2` that is
+/// [`Error::NoteSpent`]. The same reason also refuses a swap's `p` that is
 /// already somebody's note, and from the wording alone the two are one: a
 /// caller that named its own outputs and needs to know which it was looks its
 /// inputs up. This crate's own rotate, split and merge mint to fresh secrets,

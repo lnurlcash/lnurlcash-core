@@ -3,6 +3,83 @@
 Semantic versioning. While the LUD-25 draft is unmerged, `0.x` minor bumps may
 carry breaking changes; pin an exact version.
 
+## 0.5.0 - unreleased
+
+Breaking. Follows LUD-25 and LUD-26 as of lnurl/luds `b071263` and grades
+against `lnurlcash-conformance` 0.19.0 (the same vectors, grader and mock mint
+as 0.18.1).
+
+### What breaks for people's wallets
+
+- **One `lnurlcash` object.** Every field LUD-25 and LUD-26 add to another
+  LUD's response is read from `lnurlcash` and nowhere else: `withdrawLink`,
+  `mintPubkey` and `fees` on the mint payRequest, `mintPubkey`, `fees` and
+  `c` on a note's withdrawRequest, `credit` on a mint invoice. A
+  withdrawRequest without `lnurlcash` is a plain LUD-03 voucher and
+  `parse_note_info` refuses it as a note; a payRequest with a top-level
+  `withdrawLink` (the shape before) is refused. Mints on conformance 0.17
+  stop parsing.
+- **A swap is one form POST.** Rotate, split and merge go to the callback as
+  `application/x-www-form-urlencoded`, every `k1`, a `p` per output and one
+  fewer `amount` than `p`; `p1`, `p2` and the query-string form are gone. A
+  melt stays a GET. `Request` gains `method` (`Method::{Get, Post}`) and
+  `body`: a caller with its own HTTP stack must send a POST's body, and
+  follow no redirect off the host with it.
+- **`c` is an array.** A swap answers one `cs1` per `p`, in order.
+  `MutationResponse.certificates` replaces the `signature` and
+  `change_signature` fields (now methods); a bare-string `c` or `c`/`c2`
+  certifies nothing and is `Error::Unverifiable`.
+- **Fees only when value enters, and a quoted credit.** `fees` is
+  `{"base_msat", "ppm"}` in `lnurlcash`; the `Mint fees:` metadata token is
+  no longer read. `parse_mint_fee` is gone for `parse_fees`, and `MintFee`
+  loses `address_fee_msat` (no address fee is advertised: a registration's
+  `pr` is the quote). `apply_mint_fee` no longer rounds to whole satoshis.
+  `Client::request_mint_invoice` takes the `PayRequestInfo`, refuses a mint
+  that would credit under 1000 msat, and checks the invoice's quoted
+  `credit` with the new `parse_mint_invoice`.
+- **Split amounts are whole millisatoshis**, no longer whole satoshis.
+- **LUD-26 proofs are BIP-340 tagged hashes**,
+  `tagged_hash("LNURLcash/<action>", "<domain>:<username>[:<cx1>]")`; every
+  proof signed before verifies no more. A username is `a-z0-9-_.` only.
+- **An internal transfer is a POST**, and only to a Lightning Address: a
+  payRequest with `commentAllowed` (a mint) is refused.
+- **`FfiPolicy.require_signatures` defaults to true** in the bindings too,
+  as `Policy::default()` already did.
+
+### Changes
+
+- Swaps: `swap_request` and `swap_request_with_outputs` take any number of
+  `k1`, outputs and amounts, and refuse before sending a swap a SERVICE must
+  refuse (no `k1` or `p`, the wrong number of amounts, a zero amount, two
+  spends or two outputs naming one `Q`). `swap_remainder` gives the last
+  output's value, or `None` where the SERVICE answers `insufficient value`.
+  `Client::swap_notes` and `SwapOutcome`. The two-output builders wrap them.
+- Retries: `ClientConfig::mutation_retries` now covers melts too, which
+  LUD-25 has a SERVICE answer with the original `OK` and `verify`.
+- Melts: `melt_bounds` and `WithdrawRequestInfo::melt_bounds` give the
+  amounts a melt's `pr` may be for, from the value rounded down to whole
+  satoshis (luds `b071263`). `melt_request` refuses a `k1` that is no spend.
+  `parse_melt_verify` reads any error but `rate limited` as `Failed`.
+- Fees: `mint_credit`, `melt_routing_budget`, `MIN_NOTE_MSAT`;
+  `WithdrawRequestInfo.fees` and `NoteInfoByHash.fees`.
+- Pay requests: `PayRequestInfo::is_mint` and `is_lightning_address`
+  (`names_mint_output` is kept as an alias). A mint payRequest requires
+  `mintPubkey` and `fees`; a commentAllowed under 64 next to `lnurlcash` is
+  refused. `InvoiceResult.credit_msat`.
+- Reasons: `errors::{INSUFFICIENT_VALUE, RATE_LIMITED, TOO_MANY_K1,
+  TOO_MANY_P}` and `Error::is_reason`.
+- LUD-26: `address_proof_tag`, `is_valid_username`.
+- FFI follows: `FfiMethod`, `FfiRequest.{method, body}`, `swap_request`,
+  `swap_request_with_outputs`, `swap_remainder`, `parse_fees`,
+  `mint_credit`, `melt_routing_budget`, `parse_mint_invoice`,
+  `FfiInvoice.credit_msat`, `FfiMutation.certificates`,
+  `FfiPayRequest.{is_mint, is_lightning_address}`, `FfiWithdrawInfo.fees`,
+  `address_proof_digest`, `is_valid_username`.
+- Tests: `callbacks.json` is graded; both spec transcripts are replayed
+  through the parsers, with every swap, melt and internal transfer rebuilt by
+  this crate's builders; the mock mint gains a three-way msat swap,
+  `insufficient value` and a melt of a note with a msat remainder.
+
 ## 0.4.0 - unreleased
 
 Breaking. Follows LUD-25 as of lnurl/luds `fd80cdd` and grades against

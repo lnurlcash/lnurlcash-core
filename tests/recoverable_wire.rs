@@ -11,7 +11,7 @@ use lnurlcash_core::note::build_note_info_url_by_hash;
 use lnurlcash_core::protocol::{
     melt_request, merge_request_with_hash, mint_invoice_request_with_hash, note_info_request,
     parse_mutation, parse_note_info, rotate_request, rotate_request_with_hash,
-    split_request_with_hash, MutationKind, Policy,
+    split_request_with_hash, Method, MutationKind, Policy, Request,
 };
 use lnurlcash_core::recoverable::{
     decode_ck1, encode_ck1, encode_cp1, encode_cs1_with_amount, encode_cw1,
@@ -59,6 +59,27 @@ fn all(url: &str, key: &str) -> Vec<String> {
         .filter(|(k, _)| k == key)
         .map(|(_, v)| v.into_owned())
         .collect()
+}
+
+/// What a request puts on the wire, as one URL: a POST's form body read as
+/// its query, so a swap's parameters are graded where they actually go.
+fn sent(request: &Request) -> String {
+    match request.method {
+        Method::Get => {
+            assert!(request.body.is_none());
+            request.url.clone()
+        }
+        Method::Post => {
+            assert!(
+                !request.url.contains("k1="),
+                "a POST carries its spends in the body, never the URL"
+            );
+            format!(
+                "https://sent.example/?{}",
+                request.body.as_deref().unwrap_or("")
+            )
+        }
+    }
 }
 
 fn one(url: &str, key: &str) -> Option<String> {
@@ -220,8 +241,11 @@ fn an_echoed_ck1_must_be_the_same_valid_bearer() {
                 "k1": echoed,
                 "minWithdrawable": 21_000,
                 "maxWithdrawable": 21_000,
-                "mintPubkey": vectors["mint"]["mintPubkey"],
                 "payLink": "https://mint.example/.well-known/lnurlp/mint",
+                "lnurlcash": {
+                    "mintPubkey": vectors["mint"]["mintPubkey"],
+                    "fees": {"base_msat": 1000, "ppm": 2000},
+                },
             }),
             &url,
             Policy::default(),
@@ -261,9 +285,12 @@ fn an_echoed_spend_of_the_same_bearer_note_is_the_same_note() {
             "callback": CB,
             "k1": echoed,
             "maxWithdrawable": 21_000,
-            "mintPubkey": format!("02{}", "aa".repeat(32)),
             "payLink": "https://mint.example/.well-known/lnurlp/mint",
-            "c": "cs1-as-sent",
+            "lnurlcash": {
+                "mintPubkey": format!("02{}", "aa".repeat(32)),
+                "fees": {"base_msat": 1000, "ppm": 2000},
+                "c": "cs1-as-sent",
+            },
         })
     };
     let info = parse_note_info(&body(&cw1), &url, Policy::default()).expect("the same note");
@@ -285,45 +312,46 @@ fn an_echoed_spend_of_the_same_bearer_note_is_the_same_note() {
 // ---- mutations ----
 
 #[test]
-fn a_ck1_rotates_into_a_cp1_sent_as_p1() {
+fn a_ck1_rotates_into_a_cp1_sent_as_p() {
     let (a, b) = (part2_note(0x11), part2_note(0x22));
-    let url = rotate_request_with_hash(CB, &a.ck1, &b.cp1)
-        .expect("builds")
-        .url;
+    let url = rotate_request_with_hash(CB, &a.ck1, &b.cp1).expect("builds");
+    let url = sent(&url);
     assert_eq!(one(&url, "k1"), Some(a.ck1));
-    assert_eq!(one(&url, "p1"), Some(b.cp1));
+    assert_eq!(one(&url, "p"), Some(b.cp1));
     assert_eq!(one(&url, "h"), None);
 }
 
 #[test]
-fn a_hash_output_goes_as_p1_too() {
+fn a_hash_output_goes_as_p_too() {
     let a = part2_note(0x11);
     let hash = hash_k1(&k1()).expect("hash");
-    let url = rotate_request_with_hash(CB, &a.ck1, &hash)
-        .expect("builds")
-        .url;
-    assert_eq!(one(&url, "p1"), Some(hash));
+    let url = rotate_request_with_hash(CB, &a.ck1, &hash).expect("builds");
+    let url = sent(&url);
+    assert_eq!(one(&url, "p"), Some(hash));
     assert_eq!(one(&url, "h"), None);
 }
 
 #[test]
-fn a_split_names_a_key_and_a_hash_as_p1_and_p2() {
+fn a_split_names_a_key_and_a_hash_as_p_in_order() {
     let (a, b) = (part2_note(0x11), part2_note(0x22));
     let hash = hash_k1(&k1()).expect("hash");
-    let url = split_request_with_hash(CB, &[a.ck1], 5_000, &b.cp1, &hash)
-        .expect("builds")
-        .url;
-    assert_eq!(one(&url, "p1"), Some(b.cp1.clone()));
-    assert_eq!(one(&url, "p2"), Some(hash.clone()));
-    assert_eq!((one(&url, "h"), one(&url, "h2")), (None, None));
+    let url = split_request_with_hash(CB, &[a.ck1], 5_000, &b.cp1, &hash).expect("builds");
+    let url = sent(&url);
+    assert_eq!(all(&url, "p"), vec![b.cp1.clone(), hash.clone()]);
+    assert_eq!(all(&url, "amount"), vec!["5000".to_string()]);
+    assert_eq!(
+        (one(&url, "h"), one(&url, "p1"), one(&url, "p2")),
+        (None, None, None)
+    );
 
     // and the other way round
-    let url = split_request_with_hash(CB, &[k1()], 5_000, &hash, &b.cp1)
-        .expect("builds")
-        .url;
-    assert_eq!(one(&url, "p1"), Some(hash));
-    assert_eq!(one(&url, "p2"), Some(b.cp1));
-    assert_eq!((one(&url, "h"), one(&url, "h2")), (None, None));
+    let url = split_request_with_hash(CB, &[k1()], 5_000, &hash, &b.cp1).expect("builds");
+    let url = sent(&url);
+    assert_eq!(all(&url, "p"), vec![hash, b.cp1]);
+    assert_eq!(
+        (one(&url, "h"), one(&url, "p1"), one(&url, "p2")),
+        (None, None, None)
+    );
 }
 
 #[test]
@@ -357,17 +385,16 @@ fn an_output_that_names_no_note_is_never_sent() {
 #[test]
 fn a_merge_takes_a_bearer_note_and_a_key_path_note_together() {
     let (a, c) = (part2_note(0x11), part2_note(0x33));
-    let url = merge_request_with_hash(CB, &[k1(), a.ck1.clone()], &c.cp1)
-        .expect("builds")
-        .url;
+    let url = merge_request_with_hash(CB, &[k1(), a.ck1.clone()], &c.cp1).expect("builds");
+    let url = sent(&url);
     assert_eq!(all(&url, "k1"), vec![k1(), a.ck1]);
-    assert_eq!(one(&url, "p1"), Some(c.cp1));
+    assert_eq!(one(&url, "p"), Some(c.cp1));
 }
 
 // ---- what a response owes each output ----
 //
-// A cp1 output is owed its amount-bearing cs1, in `c` or in `c2` for a
-// split's change, whatever the policy says. A bearer output named by its hash
+// A cp1 output is owed its amount-bearing cs1, in `c` at its own position,
+// whatever the policy says. A bearer output named by its hash
 // is certified by a mint with a signer and may be uncertified by one without.
 // The request records which it named, and the parser reads that back.
 
@@ -465,17 +492,17 @@ fn an_uncertified_cp1_output_is_unverifiable_whatever_the_policy() {
     // certified, the same rotate is fine, and the certificate comes back
     let request = rotate_request_with_hash(CB, &a.ck1, &b.cp1).expect("builds");
     let response = parse_mutation(
-        &json!({"status": "OK", "c": b.cs1_shaped}),
+        &json!({"status": "OK", "c": [b.cs1_shaped]}),
         MutationKind::Rotate,
         &request.outputs,
         Policy::default(),
     )
     .expect("a certified cp1 output");
-    assert_eq!(response.signature, Some(b.cs1_shaped));
+    assert_eq!(response.signature(), Some(b.cs1_shaped.as_str()));
 }
 
 #[test]
-fn a_cp1_change_is_owed_its_certificate_in_c2() {
+fn a_cp1_change_is_owed_its_certificate_at_its_position() {
     let b = part2_note(0x22);
     let hash = hash_k1(&k1()).expect("hash");
     let request = split_request_with_hash(CB, &[k1()], 5_000, &hash, &b.cp1).expect("builds");
@@ -484,7 +511,9 @@ fn a_cp1_change_is_owed_its_certificate_in_c2() {
     // mode or carry its certificate, and neither excuses the change
     for body in [
         json!({"status": "OK"}),
-        json!({"status": "OK", "c": "ab".repeat(65)}),
+        json!({"status": "OK", "c": ["ab".repeat(65)]}),
+        // the shape before luds bea9255
+        json!({"status": "OK", "c": "ab".repeat(65), "c2": b.cs1_shaped}),
     ] {
         let err = parse_mutation(
             &body,
@@ -497,7 +526,10 @@ fn a_cp1_change_is_owed_its_certificate_in_c2() {
         )
         .expect_err("a cp1 change is owed its certificate");
         assert!(matches!(err, Error::Unverifiable { .. }), "{body}: {err:?}");
-        assert!(err.to_string().contains("split's change"), "{body}: {err}");
+        assert!(
+            err.to_string().contains("output 2 of the split"),
+            "{body}: {err}"
+        );
     }
 
     // a no-signer mint, tolerated: the change is certified and the bearer
@@ -508,7 +540,7 @@ fn a_cp1_change_is_owed_its_certificate_in_c2() {
     };
     assert!(matches!(
         parse_mutation(
-            &json!({"status": "OK", "c2": b.cs1_shaped}),
+            &json!({"status": "OK", "c": [null, b.cs1_shaped]}),
             MutationKind::Split,
             &request.outputs,
             Policy::default(),
@@ -516,14 +548,14 @@ fn a_cp1_change_is_owed_its_certificate_in_c2() {
         Err(Error::Unverifiable { .. })
     ));
     let response = parse_mutation(
-        &json!({"status": "OK", "c2": b.cs1_shaped}),
+        &json!({"status": "OK", "c": [null, b.cs1_shaped]}),
         MutationKind::Split,
         &request.outputs,
         tolerant,
     )
     .expect("the change is certified and the bearer note is excused");
-    assert_eq!(response.signature, None);
-    assert_eq!(response.change_signature, Some(b.cs1_shaped));
+    assert_eq!(response.signature(), None);
+    assert_eq!(response.change_signature(), Some(b.cs1_shaped.as_str()));
 }
 
 #[test]

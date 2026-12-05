@@ -10,8 +10,9 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::errors::{Error, Result};
+use crate::fees::mint_credit;
 use crate::note::with_new_k1;
-use crate::protocol::{self, MutationKind, Policy, Request};
+use crate::protocol::{self, Method, MutationKind, Policy, Request, FORM_CONTENT_TYPE};
 use crate::secrets::generate_note_secret;
 use crate::urls::is_allowed_service_url;
 
@@ -41,22 +42,22 @@ pub struct ClientConfig {
     /// caller takes on by doing so.
     pub secret_source: fn() -> String,
     /// What this client insists a SERVICE does. See [`Policy`]; the default
-    /// requires a `mintPubkey` on every note and accepts a bearer note
-    /// uncertified, since LUD-25 makes certifying one a SHOULD. The notes this
-    /// client generates are all bearer notes.
+    /// is LUD-25's: a `mintPubkey` on every note, and a certificate for every
+    /// output. The notes this client generates are all bearer notes.
     pub policy: Policy,
-    /// How many times to re-send a rotate, split or merge whose outcome the
-    /// transport lost.
+    /// How many times to re-send a swap or melt whose outcome the transport
+    /// lost.
     ///
-    /// LUD-25 requires a SERVICE to answer a byte-identical retry with the
-    /// original success ("Retrying a mutation"), so re-sending resolves the
+    /// LUD-25 requires a SERVICE to answer a retry with the original success
+    /// ("Retries"): a swap burning the same notes with the same `p` and
+    /// `amount` in the same order, and a melt of the same note with the same
+    /// `pr`, which returns the same `verify`. So re-sending resolves the
     /// ambiguity rather than compounding it: a conforming SERVICE replays, and
     /// one that refuses leaves the caller exactly where an un-retried failure
-    /// would have.
-    ///
-    /// Never applied to a melt, which carries `pr`, is paid out asynchronously
-    /// and has no replay guarantee at all. Defaults to 1; zero gives up on the
-    /// first ambiguous answer.
+    /// would have. A melt whose payment failed restored its note, so a retry
+    /// of it is a fresh melt of the same note into the same `pr`, which is
+    /// what was asked. Defaults to 1; zero gives up on the first ambiguous
+    /// answer.
     pub mutation_retries: u32,
 }
 
@@ -86,6 +87,14 @@ pub struct SplitOutcome {
     pub change_signature: Option<String>,
 }
 
+/// A swap's resulting notes: one fresh secret per output, in output order,
+/// each with the certificate the SERVICE returned for it.
+#[derive(Debug, Clone)]
+pub struct SwapOutcome {
+    pub k1s: Vec<String>,
+    pub certificates: Vec<Option<String>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MeltOutcome {
     /// An echoed `pr`, which some SERVICEs send.
@@ -106,6 +115,9 @@ pub struct SettledNote {
 #[derive(Debug)]
 pub struct Client {
     http: reqwest::Client,
+    /// For POSTs, whose body carries spends: it follows no redirect off the
+    /// host it was sent to.
+    post_http: reqwest::Client,
     config: ClientConfig,
 }
 
@@ -116,10 +128,14 @@ impl Default for Client {
 }
 
 /// Which redirects to follow. Every hop must pass the same admission rule as
-/// the first URL, and a request carrying a spend (`k1` in its query) is never
-/// followed to another host: LUD-25 has a WALLET refuse a redirect that would
-/// hand the spend to anyone but the mint it was meant for (luds `fd80cdd`).
-fn follow_redirect(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
+/// the first URL, and a request carrying a spend (`k1` in its query, or any
+/// POST, whose body carries them) is never followed to another host: LUD-25
+/// has a WALLET refuse a redirect that would hand the spend to anyone but the
+/// mint it was meant for.
+fn follow_redirect(
+    attempt: reqwest::redirect::Attempt,
+    body_carries_spend: bool,
+) -> reqwest::redirect::Action {
     if attempt.previous().len() >= 5 {
         return attempt.error("too many redirects");
     }
@@ -130,7 +146,7 @@ fn follow_redirect(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Ac
     let Some(first) = attempt.previous().first() else {
         return attempt.follow();
     };
-    let carries_spend = first.query_pairs().any(|(key, _)| key == "k1");
+    let carries_spend = body_carries_spend || first.query_pairs().any(|(key, _)| key == "k1");
     if carries_spend && first.host_str() != next.host_str() {
         return attempt.error("refusing a redirect that would carry a spend to another host");
     }
@@ -143,12 +159,20 @@ impl Client {
     }
 
     pub fn with_config(config: ClientConfig) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(config.timeout)
-            .redirect(reqwest::redirect::Policy::custom(follow_redirect))
-            .build()
-            .unwrap_or_default();
-        Client { http, config }
+        let build = |body_carries_spend: bool| {
+            reqwest::Client::builder()
+                .timeout(config.timeout)
+                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                    follow_redirect(attempt, body_carries_spend)
+                }))
+                .build()
+                .unwrap_or_default()
+        };
+        Client {
+            http: build(false),
+            post_http: build(true),
+            config,
+        }
     }
 
     async fn run(&self, request: Request) -> Result<Value> {
@@ -167,7 +191,15 @@ impl Client {
 
         // Transport failures are ambiguous for a mutating request: the request
         // may well have arrived, and only the answer was lost.
-        let response = match self.http.get(&request.url).send().await {
+        let sent = match request.method {
+            Method::Get => self.http.get(&request.url),
+            Method::Post => self
+                .post_http
+                .post(&request.url)
+                .header(reqwest::header::CONTENT_TYPE, FORM_CONTENT_TYPE)
+                .body(request.body.clone().unwrap_or_default()),
+        };
+        let response = match sent.send().await {
             Ok(response) => response,
             Err(err) if err.is_timeout() => {
                 return Err(attach(Error::ambiguous(
@@ -195,33 +227,29 @@ impl Client {
         })
     }
 
-    /// One mutating GET, re-sent while the transport keeps losing the answer.
+    /// One melt or swap, re-sent while the transport keeps losing the answer.
     ///
-    /// LUD-25's "Retrying a mutation" is what makes this safe and what makes it
-    /// useful: a SERVICE MUST answer a byte-identical rotate, split or merge
-    /// with the success it returned the first time, signature and all, rather
-    /// than with the already-spent refusal its burned inputs would otherwise
-    /// earn. So a second attempt turns "we don't know" into an answer.
+    /// LUD-25's "Retries" is what makes this safe and what makes it useful: a
+    /// SERVICE MUST answer a repeated swap or melt with the success it
+    /// returned the first time, certificates and `verify` and all, rather than
+    /// with the `already in use` its burned inputs would otherwise earn. So a
+    /// second attempt turns "we don't know" into an answer.
     ///
-    /// The request is cloned rather than rebuilt, because the replay is matched
-    /// on the notes the k1s open, `p1`, `p2` and `amount`. Regenerating a secret between
-    /// attempts would make the retry a DIFFERENT mutation, and against a
-    /// SERVICE that had already applied the first, a second real burn.
+    /// The request is cloned rather than rebuilt, because the replay is
+    /// matched on the notes the k1s open, the `p` and the `amount`, in order.
+    /// Regenerating a secret between attempts would make the retry a
+    /// DIFFERENT swap, and against a SERVICE that had already applied the
+    /// first, a second real burn.
     ///
     /// Only ambiguity is retried. A definitive refusal is the SERVICE's
-    /// considered answer and asking again cannot improve it. A melt is never
-    /// retried at all - see [`ClientConfig::mutation_retries`].
+    /// considered answer and asking again cannot improve it.
     async fn run_mutation(
         &self,
         request: Request,
         kind: MutationKind,
     ) -> Result<protocol::MutationResponse> {
         let secrets = request.new_secrets.clone();
-        let attempts = if kind == MutationKind::Melt {
-            0
-        } else {
-            self.config.mutation_retries
-        };
+        let attempts = self.config.mutation_retries;
         let mut last = None;
         for _ in 0..=attempts {
             let outcome = async {
@@ -298,10 +326,11 @@ impl Client {
             .await?;
         Ok(RotateOutcome {
             k1: fresh,
-            signature: response.signature,
+            signature: response.signature().map(str::to_string),
         })
     }
 
+    /// A split: a note worth `amount_msat`, and the change, worth the rest.
     pub async fn split_note(
         &self,
         callback: &str,
@@ -319,8 +348,38 @@ impl Client {
         Ok(SplitOutcome {
             k1: fresh,
             change,
-            signature: response.signature,
-            change_signature: response.change_signature,
+            signature: response.signature().map(str::to_string),
+            change_signature: response.change_signature().map(str::to_string),
+        })
+    }
+
+    /// Any swap (luds `bea9255`): burn every note in `k1s` and mint
+    /// `amounts_msat.len() + 1` fresh bearer notes, each but the last worth
+    /// its amount and the last the rest. The fresh secrets come back in output
+    /// order, and ride any error that may mean the swap landed.
+    pub async fn swap_notes(
+        &self,
+        callback: &str,
+        k1s: &[String],
+        amounts_msat: &[u64],
+    ) -> Result<SwapOutcome> {
+        let fresh: Vec<String> = (0..=amounts_msat.len())
+            .map(|_| (self.config.secret_source)())
+            .collect();
+        let kind = match (amounts_msat.len() + 1).cmp(&k1s.len()) {
+            std::cmp::Ordering::Equal => MutationKind::Rotate,
+            std::cmp::Ordering::Less => MutationKind::Merge,
+            std::cmp::Ordering::Greater => MutationKind::Split,
+        };
+        let response = self
+            .run_mutation(
+                protocol::swap_request(callback, k1s, &fresh, amounts_msat)?,
+                kind,
+            )
+            .await?;
+        Ok(SwapOutcome {
+            k1s: fresh,
+            certificates: response.certificates,
         })
     }
 
@@ -334,7 +393,7 @@ impl Client {
             .await?;
         Ok(RotateOutcome {
             k1: fresh,
-            signature: response.signature,
+            signature: response.signature().map(str::to_string),
         })
     }
 
@@ -355,25 +414,45 @@ impl Client {
         protocol::parse_invoice(&body, amount_msat)
     }
 
-    /// An invoice that mints a note the caller already holds the secret to.
+    /// An invoice that mints a note the caller already holds the secret to,
+    /// at a mint payRequest ([`protocol::PayRequestInfo::is_mint`]). Its
+    /// `credit_msat` is what the note will be worth, held to at least what
+    /// the payRequest's fees give: show it before paying.
+    ///
+    /// Refused before anything is sent at a payRequest that is no mint, or
+    /// for an amount whose note would be worth under 1000 msat, which the
+    /// SERVICE would refuse `insufficient value`.
     ///
     /// **Persist `mint_secret` before paying the invoice this returns.** The
     /// SERVICE only ever learns its hash, so it cannot help reconstruct it,
     /// and a paid invoice whose secret was lost is a note nobody can spend.
     pub async fn request_mint_invoice(
         &self,
-        pay_callback: &str,
+        pay_request: &protocol::PayRequestInfo,
         amount_msat: u64,
         mint_secret: &str,
     ) -> Result<protocol::InvoiceResult> {
+        let fee = match pay_request.mint_fee {
+            Some(fee) if pay_request.is_mint() => fee,
+            _ => {
+                return Err(Error::RequestRefused(
+                    "that payRequest is not a mint - no invoice was requested".into(),
+                ))
+            }
+        };
+        if mint_credit(amount_msat, fee).is_none() {
+            return Err(Error::RequestRefused(format!(
+                "a mint of {amount_msat} msat would credit under 1000 msat after the advertised fees - no invoice was requested"
+            )));
+        }
         let body = self
             .run(protocol::mint_invoice_request(
-                pay_callback,
+                &pay_request.callback,
                 amount_msat,
                 mint_secret,
             )?)
             .await?;
-        protocol::parse_invoice(&body, amount_msat)
+        protocol::parse_mint_invoice(&body, amount_msat, fee)
     }
 
     pub async fn fetch_invoice_verification(
@@ -404,26 +483,25 @@ impl Client {
         }
     }
 
-    /// Resolve what a split's change or a merge's output is ACTUALLY worth, then
+    /// Resolve what a note is ACTUALLY worth by its informational GET, then
     /// rotate it before further use.
     ///
-    /// Neither response carries an amount - the spec's only source of truth is
-    /// an informational GET - and a fee-charging SERVICE may have deducted from
-    /// a split's change or refunded into a merge's result. That GET puts k1 on
-    /// the wire, so a rotate follows, best-effort.
+    /// A swap's response carries no amounts - the spec's only source of truth
+    /// is an informational GET. That GET puts k1 on the wire, so a rotate
+    /// follows, best-effort.
     ///
     /// "Best-effort" means a rotate the SERVICE definitively REFUSED. It cannot
     /// mean one that MAY have landed. This used to be a blanket `Err(_)`, which
     /// covered both and returned the exposed k1 either way, shaped exactly like
     /// a success. When the request had in fact landed, the SERVICE had burned
-    /// that k1 and minted the rotated note at `p1`, whose only copy anywhere
+    /// that k1 and minted the rotated note at its `p`, whose only copy anywhere
     /// was the fresh secret [`Error::with_secrets`] attaches for precisely this
     /// reason. Discarding it handed the caller a dead secret and dropped the
     /// live one: an unrecoverable loss of a bearer note, reported as a settled
     /// one.
     ///
     /// It is the last place that can go wrong, too. The mutation has already
-    /// been re-sent the way LUD-25's "Retrying a mutation" requires - see
+    /// been re-sent the way LUD-25's "Retries" requires - see
     /// [`ClientConfig::mutation_retries`] - so anything uncertain arriving here
     /// has exhausted them.
     pub async fn settle_note(
@@ -468,7 +546,7 @@ impl Client {
             // Ambiguous and Unverifiable both mean the rotate reached the
             // SERVICE; NoteSpent and NoteUnknown are also exactly what a
             // mutation it ALREADY applied looks like asked a second time. In
-            // every one of those the note at `p1` may exist, and the secret
+            // every one of those the note at its `p` may exist, and the secret
             // riding the error is the only key to it.
             Err(err) => Err(err),
         }
