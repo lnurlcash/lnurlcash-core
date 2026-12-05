@@ -26,8 +26,8 @@ hand-written port drifting away from a draft spec.
 ## Layout
 
 **`protocol`** has no I/O in it. Each operation is a `Request` — a URL to GET,
-plus the fresh secrets that must survive if the answer is lost — paired with a
-`parse_*` function for what comes back. A caller with its own HTTP stack needs
+or a URL and a form body to POST, plus the fresh secrets that must survive if
+the answer is lost — paired with a `parse_*` function for what comes back. A caller with its own HTTP stack needs
 nothing else.
 
 **`client`** (feature `client`) is a thin reqwest loop over exactly that. Off
@@ -42,7 +42,8 @@ Swift. Deliberately no async across the boundary — see below.
 ```rust
 use lnurlcash_core::{protocol, verify_note_signature};
 
-// no HTTP in the core: build, GET it yourself, parse
+// no HTTP in the core: build, send it yourself, parse. A swap is a
+// Method::Post of request.body as application/x-www-form-urlencoded.
 let request = protocol::note_info_request(note_url)?;
 let body: serde_json::Value = your_http_get(&request.url)?;
 let info = protocol::parse_note_info(&body, note_url, protocol::Policy::default())?;
@@ -64,7 +65,7 @@ let fresh = client.rotate_note(&info.callback, &info.k1).await?;
 
 **1. Never let the service generate a replacement secret.** On rotate, split
 and merge the *wallet* draws a fresh 32 bytes and discloses only
-`sha256(secret)` as `p1`. A service-issued replacement has, structurally, been
+`sha256(secret)` as a `p`. A service-issued replacement has, structurally, been
 seen by that service, so a "rotate" that accepts one closes no exposure at
 all.
 
@@ -91,13 +92,20 @@ match client.rotate_note(&callback, &k1).await {
 `Error::is_ambiguous()` and `Error::is_definitive()` are the two questions
 worth asking about any failure here.
 
-A mutation whose answer the transport lost is re-sent rather than given up on.
-LUD-25 requires a service to answer a byte-identical rotate, split or merge
-with the success it already returned, so the retry usually completes the
-operation and the caller never sees an error at all
-(`ClientConfig::mutation_retries`, default 1). Never a melt, which carries
-`pr`, is paid asynchronously and has no replay guarantee; and never a
-definitive refusal, which is the service's considered answer.
+A swap or melt whose answer the transport lost is re-sent rather than given up
+on. LUD-25 requires a service to answer a repeated swap (the same notes, `p`
+and `amount` in the same order) or melt (the same note and `pr`) with the
+success it already returned, so the retry usually completes the operation and
+the caller never sees an error at all (`ClientConfig::mutation_retries`,
+default 1). Never a definitive refusal, which is the service's considered
+answer.
+
+Rotate, split and merge are one operation on the wire, the swap: a form POST
+to the callback burning every `k1` and minting a note at every `p`, each but
+the last worth its `amount` and the last the rest, in whole millisatoshis.
+`swap_request` and `Client::swap_notes` take any number of each;
+`swap_remainder` says what the last output will be worth, or that the service
+would refuse it `insufficient value` for being under 1000 msat.
 
 **2b. A certificate proves issuance, not that your spend opens the note.**
 A mint certifies every note with a `cs1` over its public key `Q` and the
@@ -107,22 +115,35 @@ a `ck1` whose signature opens nothing. `check_note` (and
 that reason: it checks the spend opens `Q` there as well as the certificate.
 `check_note_url` reads everything off a certified note URL.
 
-A `cp1` output is owed its `cs1` whatever the policy says: without it
-`parse_mutation` raises `Error::Unverifiable`, which **carries the fresh
-secrets**, because the mutation landed and the note is real. A bearer output
-named by its hash is certified by a mint with a signer and may come back
-uncertified from one without; `Policy { require_signatures: true, ..Policy::default() }`
-refuses that. Hand `parse_mutation` the request's `outputs` so it knows which
-kind it asked for.
+A swap answers `"c": [cs1, ...]`, one certificate per `p` in order, and every
+output is owed its own. Without it `parse_mutation` raises
+`Error::Unverifiable`, which **carries the fresh secrets**, because the
+mutation landed and the note is real. A `cp1` output is owed its `cs1`
+whatever the policy says; a bearer output named by its hash may be excused for
+a mint with no signer by `Policy { require_signatures: false, ..Policy::default() }`.
+Hand `parse_mutation` the request's `outputs` so it knows what it asked for.
 
-`parse_note_info` refuses a `withdrawRequest` without a valid `mintPubkey`;
+Everything LUD-25 and LUD-26 add to another LUD's response lives in one
+`lnurlcash` object. `parse_note_info` refuses a `withdrawRequest` without one
+(it is a plain LUD-03 voucher, not a note), or without a valid
+`lnurlcash.mintPubkey` or `lnurlcash.fees`;
 `Policy { require_mint_pubkey: false, ..Policy::default() }` admits a mint
-that publishes none, knowing nothing it issues can then be checked offline.
+that publishes no key, knowing nothing it issues can then be checked offline.
+
+**2c. Show the quoted credit before paying.** A service charges fees only when
+value enters it: swaps are free, and a melt pays the note's value. A mint
+invoice quotes `lnurlcash.credit`, what the note will hold, and
+`parse_mint_invoice` (which `Client::request_mint_invoice` uses) refuses one
+that quotes none, or less than the advertised `lnurlcash.fees` give. Credits
+are whole millisatoshis, so a note can carry a msat remainder; its
+`withdrawRequest` lets a melt invoice from the value rounded down to whole
+satoshis (`WithdrawRequestInfo::melt_bounds`).
 
 **3. A melt's `OK` means "in flight", not "spent".** The service pays
 asynchronously and only burns the note once the payment settles, restoring it
 if the payment fails. A failed melt is never reported back through the
-callback — only observed as the note becoming spendable again.
+callback: follow the LUD-21 `verify` the `OK` carries (`parse_melt_verify`,
+`Client::fetch_melt_state`), or look the note up.
 `Error::NotePending` means retry, never spent.
 
 **4. Rotate the instant you claim a minted note.** The preimage that mints a
@@ -246,8 +267,9 @@ Keys are plain BIP-32 below each mint's root (LUD-26):
 
 ```text
 S            = m/139'/d1/d2/d3/d4    LUD-05's steps over the domain, no port
-S/a'/0/i     wallet: every note you mint, rotate or merge into, and a split's p1
-S/a'/1/i     change: a split's p2
+S/a'/0/i     wallet: every note you mint, rotate or merge into, and a split's
+             outputs but the last
+S/a'/1/i     change: a split's last output
 S/a'/2/n'    share n, handed out as its cx1 (an xpub)
 S/a'/2/n'/i  note i of share n, picked and credited by the mint
 ```
@@ -262,7 +284,7 @@ let key = derive_note_key(&root, NotePath::Wallet { account: 0, index: i })?;
 let cp1 = encode_cp1(&key.output_key); // what the mint sees
 let ck1 = encode_ck1(&sign_note_ownership(&key.secret_key, note_url)?); // spends it at this mint only
 
-let cs1 = encode_cs1_with_amount(amount_msat, &mint_signature);
+let cs1 = encode_cs1_with_amount(amount_msat, &mint_signature, signed_at);
 let check = check_note(&ck1, note_url, amount_msat, &cs1, &mint_pubkey); // offline
 assert!(check.is_some_and(|check| check.is_verified()));
 
@@ -277,38 +299,34 @@ ever open it, so a note minted to one is value destroyed. To spend a note
 whose `Q` commits to a script tree by its key path, sign with
 `spend::taproot_tweak_secret_key`.
 
-Certificates travel as `c` (and `c2` for a split's change) in withdraw
-responses and the informational GET, and a certified note URL carries
-`&c=<cs1>`. Reading still accepts the legacy `sig`, `sig2` and `&sig=`; only
-`c`, `c2` and `&c=` are written. A current `cs1` is `r || s || recovery-id`
-with the recovery id 0 to 3. `check_note` and `check_note_certificate` still
-read the certificates older mints issued, and say so: over `hex(Q)` without
-the domain (`CertifiedOver::LegacyOutputKey`), or over a bearer note's `h`
-before notes were keyed by `Q` (`CertifiedOver::LegacyHash`). The fixed-HRP
-`encode_cs1`/`decode_cs1` remain for notes certified before the
-amount-bearing form; `decode_any_cs1` accepts either.
+Certificates travel as a swap's `c` array and the informational GET's
+`lnurlcash.c`, and a certified note URL carries `&c=<cs1>`. A current `cs1` is
+`r || s || recovery-id || u32 t`, 69 bytes, with the recovery id 0 to 3;
+older shapes are refused.
 
 A share's own key proves a Lightning Address registration:
 `sign_address_proof(&share.private_key, action, domain, username, cx1)` returns
-the raw 64-byte BIP-340 proof over
-`sha256("LNURLcash:register:<domain>:<username>:<cx1>")`,
-`sha256("LNURLcash:update:<domain>:<username>:<new cx1>")` (by the key on file;
-a PUT also carries a register proof by the new share) or
-`sha256("LNURLcash:unregister:<domain>:<username>")`. `domain` is the
+the raw 64-byte BIP-340 proof over a BIP-340 tagged hash,
+`tagged_hash("LNURLcash/register", "<domain>:<username>:<cx1>")`,
+`tagged_hash("LNURLcash/update", "<domain>:<username>:<new cx1>")` (by the key
+on file; a PUT also carries a register proof by the new share) or
+`tagged_hash("LNURLcash/unregister", "<domain>:<username>")`. `domain` is the
 SERVICE's hostname, so a proof one SERVICE saw cannot be replayed at another,
-and the username is lowercased. `verify_address_proof` is the SERVICE's side:
-it checks against `x(P)` of the signer's `cx1`.
+and the username is lowercased and `a-z0-9-_.` only (`is_valid_username`).
+`verify_address_proof` is the SERVICE's side: it checks against `x(P)` of the
+signer's `cx1`. No address fee is advertised: a registration's `pr` is the
+quote.
 
 `internal_transfer_request` pays a Lightning Address at the note's own mint
-with the whole note, sent to the address's payRequest callback, and refuses
-before anything is sent unless the address's `withdrawLink` is on the note's
-domain. `parse_mint_fee` reads LUD-26's address fee, the third `Mint fees`
-value, into `MintFee::address_fee_msat`.
+with the whole note, a form POST to the address's payRequest callback, and
+refuses before anything is sent unless the payRequest is a Lightning Address,
+not the mint payRequest, whose `lnurlcash.withdrawLink` is on the note's
+domain.
 
 The wire takes every kind. Any spend goes anywhere a k1 does. An output goes
-as `p1`/`p2`, a `cp1` or a bearer note's hash alike, and the
-`*_request_with_hash` builders refuse, before anything is sent, one that names
-no note. `mint_invoice_request_with_hash` sends it as the comment, and
+as a `p`, a `cp1` or a bearer note's hash alike, and the swap builders refuse,
+before anything is sent, one that names no note, or two spends or two outputs
+naming the same `Q`. `mint_invoice_request_with_hash` sends it as the comment, and
 `build_note_info_url_by_hash` as `?p=`. `note_lookup_of(k1)` is what to look a
 note up by without disclosing it. The decoders also read the three older
 `ck1` shapes, so existing notes stay spendable: Schnorr over the fixed message

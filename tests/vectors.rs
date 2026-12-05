@@ -11,10 +11,11 @@ use lnurlcash_core::cash::{
     derive_cash_domain_node, derive_cash_root, derive_service_root, CashNode,
 };
 use lnurlcash_core::protocol::{
-    melt_request, mint_invoice_request, mint_invoice_request_with_hash, note_info_request,
-    parse_invoice, parse_mutation, parse_note_info, parse_pay_request, parse_verify,
-    rotate_request, rotate_request_with_hash, split_request, split_request_with_hash, MutationKind,
-    MutationResponse, Policy, Request,
+    melt_bounds, melt_request, merge_request, mint_invoice_request, mint_invoice_request_with_hash,
+    note_info_request, parse_melt_verify, parse_mint_invoice, parse_mutation, parse_note_info,
+    parse_note_info_by_hash, parse_pay_request, parse_verify, rotate_request,
+    rotate_request_with_hash, split_request, split_request_with_hash, swap_remainder, swap_request,
+    swap_request_with_outputs, MeltState, Method, MutationKind, MutationResponse, Policy, Request,
 };
 use lnurlcash_core::recoverable::{
     cash_node_to_cx1, decode_ck1, decode_cp1, decode_cs1_with_amount, decode_cw1, decode_cx1,
@@ -36,12 +37,12 @@ use lnurlcash_core::{
     address_proof_digest, address_proof_message, apply_mint_fee, build_note_url, check_note,
     check_note_certificate, check_note_url, decode_bolt11_amount_msat, format_fee_percent,
     from_bech32_lnurl, gross_up_for_mint_fee, is_allowed_service_url, is_bolt11_invoice,
-    is_preimage, lightning_address_username, mint_address_url, note_declared_amount, note_id_of,
-    note_k1, note_lookup_of, note_signature, note_signature_digest, note_signature_digest_for_hash,
-    note_signature_message, note_signature_message_for_hash, parse_mint_fee, resolve_lnurl_input,
-    resolve_mint_input, resolve_note_input, same_invoice, sign_address_proof, to_bech32_lnurl,
-    verify_address_proof, verify_note_signature, verify_note_signature_hash, with_new_k1,
-    without_k1, MintFee,
+    is_preimage, lightning_address_username, mint_address_url, mint_credit, note_declared_amount,
+    note_id_of, note_k1, note_lookup_of, note_signature, note_signature_digest,
+    note_signature_digest_for_hash, note_signature_message, note_signature_message_for_hash,
+    parse_fees, resolve_lnurl_input, resolve_mint_input, resolve_note_input, same_invoice,
+    sign_address_proof, to_bech32_lnurl, verify_address_proof, verify_note_signature,
+    verify_note_signature_hash, with_new_k1, without_k1, MintFee,
 };
 use lnurlcash_core::{hash_k1, Error};
 use secp256k1::ecdsa::RecoverableSignature;
@@ -78,8 +79,14 @@ fn fee_of(value: &Value) -> MintFee {
     MintFee {
         base_fee_msat: value["baseFeeMsat"].as_u64().expect("baseFeeMsat"),
         fee_ppm: value["feePpm"].as_u64().expect("feePpm"),
-        // absent from the apply and grossUp cases, which do not use it
-        address_fee_msat: value["addressFeeMsat"].as_u64(),
+    }
+}
+
+/// `lnurlcash.fees` as it is on the wire.
+fn wire_fee_of(value: &Value) -> MintFee {
+    MintFee {
+        base_fee_msat: value["base_msat"].as_u64().expect("base_msat"),
+        fee_ppm: value["ppm"].as_u64().expect("ppm"),
     }
 }
 
@@ -230,19 +237,29 @@ fn fee_vectors() {
     let vectors = load("fees.json");
 
     for case in vectors["parse"].as_array().expect("parse") {
-        let metadata = str_of(case, "metadata");
+        let lnurlcash = &case["lnurlcash"];
         let expected = case["expect"].as_object().map(|_| fee_of(&case["expect"]));
-        assert_eq!(parse_mint_fee(&metadata), expected, "metadata {metadata}");
+        assert_eq!(parse_fees(lnurlcash), expected, "lnurlcash {lnurlcash}");
     }
 
     for case in vectors["apply"].as_array().expect("apply") {
         let gross = case["grossMsat"].as_u64().expect("grossMsat");
         let fee = fee_of(&case["fee"]);
-        assert_eq!(
-            apply_mint_fee(gross, fee),
-            case["expect"].as_u64().expect("expect"),
-            "apply {fee:?} to {gross}"
-        );
+        match case["error"].as_str() {
+            Some(reason) => {
+                assert_eq!(reason, "insufficient value");
+                assert_eq!(mint_credit(gross, fee), None, "apply {fee:?} to {gross}");
+            }
+            None => {
+                let expected = case["expect"].as_u64().expect("expect");
+                assert_eq!(
+                    apply_mint_fee(gross, fee),
+                    expected,
+                    "apply {fee:?} to {gross}"
+                );
+                assert_eq!(mint_credit(gross, fee), Some(expected));
+            }
+        }
     }
 
     for case in vectors["grossUp"].as_array().expect("grossUp") {
@@ -261,11 +278,7 @@ fn fee_vectors() {
         for net in round_trip["netAmountsMsat"].as_array().expect("amounts") {
             let net = net.as_u64().expect("amount");
             let gross = gross_up_for_mint_fee(net, fee);
-            // at least net, and exactly net when net is whole satoshis
-            assert!(apply_mint_fee(gross, fee) >= net, "{net} through {fee:?}");
-            if net % 1000 == 0 {
-                assert_eq!(apply_mint_fee(gross, fee), net, "{net} through {fee:?}");
-            }
+            assert_eq!(apply_mint_fee(gross, fee), net, "{net} through {fee:?}");
             assert!(
                 apply_mint_fee(gross - 1, fee) < net,
                 "{net} through {fee:?}: {gross} is not the minimum"
@@ -340,12 +353,16 @@ fn pay_request_vectors() {
         );
         let expected_fee = case.get("mintFee").filter(|v| !v.is_null()).map(fee_of);
         assert_eq!(info.mint_fee, expected_fee, "{name}");
-        // A payRequest is only a mint if it can carry the commitment, and a
-        // mint is only a mint if it advertises where the note will live.
         assert_eq!(
-            info.names_mint_output(),
-            info.withdraw_link.is_some(),
-            "{name}: minting capability must track withdrawLink"
+            info.is_mint(),
+            case["mintPayRequest"].as_bool().expect("mintPayRequest"),
+            "{name}"
+        );
+        // lnurlcash without a mint is a LUD-26 Lightning Address
+        assert_eq!(
+            info.is_lightning_address(),
+            !info.is_mint() && info.withdraw_link.is_some(),
+            "{name}"
         );
     }
 
@@ -365,6 +382,18 @@ fn pay_request_vectors() {
     {
         let name = str_of(case, "name");
         let comment = str_of(case, "comment");
+        // a cp1 goes as the comment alone; this suite grades the bearer
+        // spelling, which repeats it as h
+        if comment.starts_with("cp1") {
+            let request = mint_invoice_request_with_hash(callback, 21_000, &comment)
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert!(
+                request.url.contains(&format!("comment={comment}")),
+                "{name}"
+            );
+            assert!(!request.url.contains("&h="), "{name}");
+            continue;
+        }
         let amount = case["amountMsat"].as_u64().expect("amountMsat");
         let request = mint_invoice_request_with_hash(callback, amount, &comment)
             .unwrap_or_else(|err| panic!("{name}: {err}"));
@@ -377,16 +406,15 @@ fn pay_request_vectors() {
         );
         assert!(request.url.contains(&format!("h={comment}")), "{name}");
         assert!(request.url.contains(&format!("amount={amount}")), "{name}");
-        assert_eq!(
-            case["noteId"].as_str(),
-            Some(comment.as_str()),
-            "{name}: the note is keyed by the commitment"
-        );
-        assert_eq!(
-            case["paymentPreimageIsBearerK1"].as_bool(),
-            Some(false),
-            "{name}: the preimage is settlement proof, never the note"
-        );
+        if let Some(id) = case["noteId"].as_str() {
+            assert_eq!(id, comment, "{name}: the note is keyed by the commitment");
+        }
+        if let Some(is_k1) = case["paymentPreimageIsBearerK1"].as_bool() {
+            assert!(
+                !is_k1,
+                "{name}: the preimage is settlement proof, never the note"
+            );
+        }
     }
 
     for case in vectors["mintCallback"]["rejected"]
@@ -395,6 +423,15 @@ fn pay_request_vectors() {
     {
         let name = str_of(case, "name");
         let amount = case["amountMsat"].as_u64().expect("amountMsat");
+        // a refusal for the note's state, or for its value, is the
+        // SERVICE's: the request itself is well formed
+        if let Some(reason) = case["reason"].as_str() {
+            if reason == "insufficient value" {
+                let fee = wire_fee_of(&case["fees"]);
+                assert_eq!(mint_credit(amount, fee), None, "{name}");
+            }
+            continue;
+        }
         // A null comment is the unnamed mint the draft forbids: this crate
         // cannot express one, because the minting builder requires the
         // commitment. A malformed one is refused before anything is sent.
@@ -410,14 +447,16 @@ fn pay_request_vectors() {
         }
     }
 
+    let invoice_fee = wire_fee_of(&vectors["invoice"]["fees"]);
     for case in vectors["invoice"]["accepted"]
         .as_array()
         .expect("invoice.accepted")
     {
         let name = str_of(case, "name");
         let requested = case["requestedMsat"].as_u64().expect("requestedMsat");
-        let invoice =
-            parse_invoice(&case["body"], requested).unwrap_or_else(|err| panic!("{name}: {err}"));
+        let invoice = parse_mint_invoice(&case["body"], requested, invoice_fee)
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(invoice.credit_msat, case["credit"].as_u64(), "{name}");
         assert_eq!(
             invoice.disposable,
             case["disposable"].as_bool().expect("disposable"),
@@ -433,7 +472,7 @@ fn pay_request_vectors() {
         let name = str_of(case, "name");
         let requested = case["requestedMsat"].as_u64().expect("requestedMsat");
         assert!(
-            parse_invoice(&case["body"], requested).is_err(),
+            parse_mint_invoice(&case["body"], requested, invoice_fee).is_err(),
             "{name}: must not parse"
         );
     }
@@ -450,6 +489,17 @@ fn pay_request_vectors() {
             "{name}"
         );
         assert_eq!(verified.preimage, opt_str(case, "preimage"), "{name}");
+    }
+
+    for case in vectors["verify"]["melt"].as_array().expect("verify.melt") {
+        let name = str_of(case, "name");
+        let state = parse_melt_verify(&case["body"]).unwrap_or_else(|err| panic!("{name}: {err}"));
+        let outcome = match state {
+            MeltState::InFlight => "in-flight",
+            MeltState::Settled { .. } => "settled",
+            MeltState::Failed => "failed",
+        };
+        assert_eq!(outcome, str_of(case, "outcome"), "{name}");
     }
 
     for case in vectors["verify"]["rejected"]
@@ -574,12 +624,19 @@ fn response_vectors() {
         assert_eq!(response_outcome(&result), expected, "{name}: {result:?}");
         match result {
             Ok(response) => {
-                assert_eq!(response.signature, opt_str(case, "signature"), "{name}");
-                assert_eq!(
-                    response.change_signature,
-                    opt_str(case, "changeSignature"),
-                    "{name}"
-                );
+                let expected: Vec<Option<String>> = case["certificates"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .map(|c| c.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if kind == MutationKind::Melt {
+                    assert!(response.certificates.is_empty(), "{name}");
+                } else {
+                    assert_eq!(response.certificates, expected, "{name}");
+                }
             }
             // The mutation may have landed, or did: whatever secrets the
             // request carried have to survive the error.
@@ -601,6 +658,141 @@ fn response_vectors() {
     // since 0.17.0 every output is owed its certificate, whatever it is, so
     // the cases no longer turn on a cp1 output
     let _ = cp1_graded;
+}
+
+// ---- the callback ----
+//
+// callbacks.json: a melt is LUD-03's GET with exactly one k1 and a pr; a swap
+// is a form POST to the callback as given, its parameters in the body.
+// Compared as parsed parameters, honouring repeats and the order within each
+// name, as the file asks.
+
+fn expected_pairs(value: &Value) -> Vec<(String, String)> {
+    value
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|pair| {
+                    (
+                        pair[0].as_str().expect("a name").to_string(),
+                        pair[1].as_str().expect("a value").to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn strings_of(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|v| v.as_str().expect("a string").to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn swap_of(case: &Value, callback: &str) -> lnurlcash_core::Result<Request> {
+    let params = &case["params"];
+    let amounts: Vec<u64> = params["amountsMsat"]
+        .as_array()
+        .map(|list| list.iter().map(|v| v.as_u64().expect("msat")).collect())
+        .unwrap_or_default();
+    swap_request_with_outputs(
+        callback,
+        &strings_of(&params["k1"]),
+        &strings_of(&params["p"]),
+        &amounts,
+    )
+}
+
+#[test]
+fn callback_vectors() {
+    let vectors = load("callbacks.json");
+    let cases = vectors["cases"].as_array().expect("cases");
+    for case in cases {
+        let name = str_of(case, "name");
+        let callback = str_of(case, "callback");
+        let request = match case["op"].as_str().expect("op") {
+            "melt" => {
+                let k1s = strings_of(&case["params"]["k1"]);
+                assert_eq!(k1s.len(), 1, "{name}");
+                melt_request(&callback, &k1s[0], &str_of(&case["params"], "pr"))
+            }
+            _ => swap_of(case, &callback),
+        }
+        .unwrap_or_else(|err| panic!("{name}: {err}"));
+        let method = match request.method {
+            Method::Get => "GET",
+            Method::Post => "POST",
+        };
+        assert_eq!(method, str_of(case, "method"), "{name}");
+        assert_eq!(
+            query_pairs_of(&request.url),
+            expected_pairs(&case["expectQuery"]),
+            "{name}: the query"
+        );
+        let body: Vec<(String, String)> = request
+            .body
+            .as_deref()
+            .map(|body| {
+                url::form_urlencoded::parse(body.as_bytes())
+                    .into_owned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let expected = expected_pairs(&case["expectBody"]);
+        for key in ["k1", "p", "amount", "pr"] {
+            assert_eq!(
+                form_values(&body, key),
+                form_values(&expected, key),
+                "{name}: {key} in the body"
+            );
+        }
+        if request.method == Method::Post {
+            assert_eq!(request.outputs, strings_of(&case["params"]["p"]), "{name}");
+        }
+    }
+
+    // the generating builders send the same shape: a split in three from
+    // fresh secrets, each output the hash of its secret
+    let secrets: Vec<String> = [0x22u8, 0x33, 0x44]
+        .iter()
+        .map(|b| hex::encode([*b; 32]))
+        .collect();
+    let three =
+        swap_request(RESPONSE_CB, &["11".repeat(32)], &secrets, &[5001, 999]).expect("builds");
+    assert_eq!(three.new_secrets, secrets);
+    let hashes: Vec<String> = secrets.iter().map(|s| hash_k1(s).unwrap()).collect();
+    assert_eq!(three.outputs, hashes);
+    assert!(merge_request(
+        RESPONSE_CB,
+        &["11".repeat(32), "aa".repeat(32)],
+        &secrets[0]
+    )
+    .is_ok());
+
+    for case in vectors["rejected"].as_array().expect("rejected") {
+        let name = str_of(case, "name");
+        let params = &case["params"];
+        match (case["op"].as_str(), case["method"].as_str()) {
+            // a melt names exactly one k1 and goes by GET, and a swap goes by
+            // POST: this crate has no way to build any of those otherwise
+            (Some("melt"), _) | (_, Some("GET")) => {
+                assert!(
+                    strings_of(&params["k1"]).len() > 1
+                        || case["method"] != if case["op"] == "melt" { "GET" } else { "POST" },
+                    "{name}"
+                );
+            }
+            _ => assert!(
+                matches!(swap_of(case, RESPONSE_CB), Err(Error::RequestRefused(_))),
+                "{name}: must be refused before it is sent"
+            ),
+        }
+    }
 }
 
 // ---- the informational GET ----
@@ -1868,40 +2060,59 @@ fn lud25_spec_vectors() {
         );
     }
 
-    // ...Mint fees, the credit rounded down to whole satoshis, and a split
+    // ...fees: a mint's credit in whole msat, a swap's outputs, a melt's bounds
     let fees = &v["fees"];
-    for case in fees["parse"].as_array().expect("parse") {
-        let text = str_of(case, "text_plain");
-        let metadata = serde_json::json!([["text/plain", text]]).to_string();
-        // a fee-free mint and an unknown fee both read as no fee here: what
-        // tells them apart is whether the token is there at all
-        let read = parse_mint_fee(&metadata).map(|fee| (fee.base_fee_msat, fee.fee_ppm));
-        let expected = &case["expect"];
-        let expected = (!expected.is_null()).then(|| {
-            (
-                expected["base_fee_msat"].as_u64().expect("base"),
-                expected["fee_ppm"].as_u64().expect("ppm"),
-            )
-        });
-        assert_eq!(read.unwrap_or((0, 0)), expected.unwrap_or((0, 0)), "{text}");
-        if expected.is_none() {
-            assert!(
-                read.is_none(),
-                "{text}: a fee that does not parse is unknown"
-            );
+    for case in fees["mint"].as_array().expect("mint") {
+        let fee = wire_fee_of(case);
+        let gross = case["amount_msat"].as_u64().expect("amount");
+        match case["error"].as_str() {
+            Some(reason) => {
+                assert_eq!(reason, "insufficient value", "{case}");
+                assert_eq!(mint_credit(gross, fee), None, "{case}");
+            }
+            None => assert_eq!(
+                mint_credit(gross, fee),
+                case["credited_msat"].as_u64(),
+                "{case}"
+            ),
         }
     }
-    for case in fees["mint"].as_array().expect("mint") {
-        let fee = MintFee {
-            base_fee_msat: case["base_fee_msat"].as_u64().expect("base"),
-            fee_ppm: case["fee_ppm"].as_u64().expect("ppm"),
-            address_fee_msat: None,
-        };
+    let msats = |value: &Value| -> Vec<u64> {
+        value
+            .as_array()
+            .expect("a list of msat")
+            .iter()
+            .map(|v| v.as_u64().expect("msat"))
+            .collect()
+    };
+    for case in fees["swap"].as_array().expect("swap") {
+        let value_in: u64 = msats(&case["values_in_msat"]).iter().sum();
+        let amounts = msats(&case["amounts_msat"]);
+        if case["values_out_msat"].is_null() {
+            assert_eq!(swap_remainder(value_in, &amounts), None, "{case}");
+            continue;
+        }
+        let out = msats(&case["values_out_msat"]);
+        assert_eq!(&out[..amounts.len()], &amounts[..], "{case}");
         assert_eq!(
-            apply_mint_fee(case["amount_msat"].as_u64().expect("amount"), fee),
-            case["credited_msat"].as_u64().expect("credited"),
+            swap_remainder(value_in, &amounts),
+            out.last().copied(),
             "{case}"
         );
+    }
+    for case in fees["melt"].as_array().expect("melt") {
+        let value = case["value_msat"].as_u64().expect("value");
+        let (min, max) = melt_bounds(value);
+        assert_eq!(Some(min), case["minWithdrawable"].as_u64(), "{case}");
+        assert_eq!(Some(max), case["maxWithdrawable"].as_u64(), "{case}");
+        let pr = case["pr_amount_msat"].as_u64();
+        let in_bounds = pr.is_none_or(|amount| (min..=max).contains(&amount));
+        assert_eq!(in_bounds, case["error"].as_bool() != Some(true), "{case}");
+        if in_bounds {
+            let paid = pr.unwrap_or(value);
+            assert_eq!(Some(paid), case["paid_msat"].as_u64(), "{case}");
+            assert_eq!(Some(value - paid), case["kept_msat"].as_u64(), "{case}");
+        }
     }
 
     // ...a timelocked note: the cw1s decode to its Q, which this crate does
@@ -1914,35 +2125,183 @@ fn lud25_spec_vectors() {
         assert_eq!(check.verdict, SpendVerdict::Unevaluated);
     }
 
-    // ...and the transcript: every answer a WALLET parses, parses
-    for step in v["transcripts"]["steps"].as_array().expect("steps") {
+    // ...and the transcript: every answer a WALLET parses, parses, and every
+    // swap and melt it sends is one this crate builds
+    let graded = grade_transcript(&v["transcripts"], &mint_pubkey);
+    assert!(graded > 20, "too little of the transcript graded: {graded}");
+}
+
+fn form_values(pairs: &[(String, String)], key: &str) -> Vec<String> {
+    pairs
+        .iter()
+        .filter(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .collect()
+}
+
+/// Replay a LUD-25 or LUD-26 transcript through this crate: each answer a
+/// WALLET reads through the parser it would use, and each swap or melt the
+/// WALLET sends rebuilt by this crate's builder and compared parameter for
+/// parameter. A request this crate refuses to build must be one the SERVICE
+/// refused too.
+/// Returns how many steps it graded.
+fn grade_transcript(transcript: &Value, mint_pubkey: &str) -> usize {
+    let mut fee = None;
+    let mut address: Option<lnurlcash_core::PayRequestInfo> = None;
+    let mut graded = 0;
+    for step in transcript["steps"].as_array().expect("steps") {
         let Some(request) = step["request"].as_str() else {
             continue;
         };
         let body = &step["response"];
-        if body["tag"] == "withdrawRequest" {
-            let url = request.trim_start_matches("GET ");
-            let info = parse_note_info(body, url, Policy::default())
-                .unwrap_or_else(|err| panic!("{request}: {err:?}"));
-            assert_eq!(
-                info.max_withdrawable,
-                body["maxWithdrawable"].as_u64().unwrap()
-            );
-            if info.max_withdrawable == 0 {
-                assert!(
-                    info.signature.is_none(),
-                    "{request}: a gone note carries no c"
-                );
-            } else {
-                let c = info.signature.expect("an outstanding note's c");
-                let k1 = info.k1.clone();
-                assert!(
-                    verify_note_signature(&k1, url, info.max_withdrawable, &c, &mint_pubkey),
-                    "{request}"
+        let refused = body["status"] == "ERROR";
+        let (method, url) = request.split_once(' ').expect("METHOD url");
+        if url.starts_with('<') {
+            // a melt's verify URL
+            parse_melt_verify(body).unwrap_or_else(|err| panic!("{request}: {err:?}"));
+            graded += 1;
+            continue;
+        }
+        let query = query_pairs_of(url);
+        let has = |key: &str| query.iter().any(|(k, _)| k == key);
+        if body["tag"] == "payRequest" {
+            let info = parse_pay_request(body).unwrap_or_else(|err| panic!("{request}: {err:?}"));
+            if let Some(link) = &info.withdraw_link {
+                fee = info.mint_fee;
+                assert_eq!(
+                    spend_domain_of(link),
+                    spend_domain_of(url),
+                    "{request}: a mint or address names its own domain"
                 );
             }
+            if info.is_lightning_address() {
+                address = Some(info);
+            }
+            graded += 1;
+        } else if body["tag"] == "withdrawRequest" {
+            let (max, signature) = if has("k1") {
+                let info = parse_note_info(body, url, Policy::default())
+                    .unwrap_or_else(|err| panic!("{request}: {err:?}"));
+                if let Some(c) = &info.signature {
+                    assert!(
+                        verify_note_signature(&info.k1, url, info.max_withdrawable, c, mint_pubkey),
+                        "{request}"
+                    );
+                }
+                (info.max_withdrawable, info.signature)
+            } else {
+                let info = parse_note_info_by_hash(body, Policy::default())
+                    .unwrap_or_else(|err| panic!("{request}: {err:?}"));
+                (info.max_withdrawable, info.signature)
+            };
+            assert_eq!(max, body["maxWithdrawable"].as_u64().unwrap(), "{request}");
+            assert_eq!(
+                max == 0,
+                signature.is_none(),
+                "{request}: an outstanding note, and only one, carries c"
+            );
+            graded += 1;
+        } else if method == "GET" && body.get("pr").is_some() {
+            // a mint invoice; a registration's address-fee pr is a POST
+            let amount: u64 = form_values(&query, "amount")
+                .first()
+                .and_then(|v| v.parse().ok())
+                .expect("an invoice request names its amount");
+            let fee = fee.expect("a mint invoice follows its payRequest");
+            let invoice = parse_mint_invoice(body, amount, fee)
+                .unwrap_or_else(|err| panic!("{request}: {err:?}"));
+            assert!(invoice.credit_msat.is_some(), "{request}");
+            graded += 1;
+        } else if method == "POST" && url.ends_with("/w/cb") {
+            let form: Vec<(String, String)> =
+                url::form_urlencoded::parse(str_of(step, "body").as_bytes())
+                    .into_owned()
+                    .collect();
+            let amounts: Option<Vec<u64>> = form_values(&form, "amount")
+                .iter()
+                .map(|a| a.parse().ok())
+                .collect();
+            // a melt by POST is nothing this crate builds
+            let built = amounts
+                .filter(|_| !form.iter().any(|(k, _)| k == "pr"))
+                .and_then(|amounts| {
+                    swap_request_with_outputs(
+                        url,
+                        &form_values(&form, "k1"),
+                        &form_values(&form, "p"),
+                        &amounts,
+                    )
+                    .ok()
+                });
+            let Some(built) = built else {
+                assert!(refused, "{request}: this crate refuses to build it");
+                graded += 1;
+                continue;
+            };
+            assert_eq!(built.method, Method::Post);
+            let ours: Vec<(String, String)> =
+                url::form_urlencoded::parse(built.body.as_deref().unwrap().as_bytes())
+                    .into_owned()
+                    .collect();
+            for key in ["k1", "p", "amount"] {
+                assert_eq!(
+                    form_values(&ours, key),
+                    form_values(&form, key),
+                    "{request} {key}"
+                );
+            }
+            let outcome = parse_mutation(
+                body,
+                MutationKind::Rotate,
+                &built.outputs,
+                Policy::default(),
+            );
+            match outcome {
+                Ok(response) => {
+                    assert!(!refused, "{request}");
+                    assert_eq!(response.certificates.len(), built.outputs.len());
+                }
+                Err(err) => assert!(refused, "{request}: {err:?}"),
+            }
+            graded += 1;
+        } else if method == "POST" && address.as_ref().is_some_and(|a| a.callback == url) {
+            // LUD-26's internal transfer, to the address's callback
+            let form: Vec<(String, String)> =
+                url::form_urlencoded::parse(str_of(step, "body").as_bytes())
+                    .into_owned()
+                    .collect();
+            let amount: u64 = form_values(&form, "amount")[0].parse().expect("msat");
+            let k1 = &form_values(&form, "k1")[0];
+            let payee = address.as_ref().unwrap();
+            let built = lnurlcash_core::protocol::internal_transfer_request(
+                payee,
+                payee.withdraw_link.as_deref().unwrap(),
+                k1,
+                amount,
+            )
+            .unwrap_or_else(|err| panic!("{request}: {err}"));
+            assert_eq!(built.method, Method::Post);
+            assert_eq!(built.url, url);
+            assert_eq!(
+                built.body.as_deref(),
+                Some(str_of(step, "body").as_str()),
+                "{request}"
+            );
+            let outcome = lnurlcash_core::protocol::parse_internal_transfer(body);
+            assert_eq!(outcome.is_ok(), !refused, "{request}: {outcome:?}");
+            graded += 1;
+        } else if method == "GET" && url.contains("/w/cb?") && has("pr") {
+            let k1 = form_values(&query, "k1");
+            let pr = form_values(&query, "pr");
+            let callback = url.split('?').next().unwrap();
+            let built = melt_request(callback, &k1[0], &pr[0]).expect("a melt");
+            assert_eq!(query_pairs_of(&built.url), query, "{request}");
+            let outcome = parse_mutation(body, MutationKind::Melt, &[], Policy::default());
+            assert_eq!(outcome.is_ok(), !refused, "{request}: {outcome:?}");
+            graded += 1;
         }
     }
+    graded
 }
 
 /// LUD-26's own published test vectors, luds' 26-vectors.json, as
@@ -2110,6 +2469,15 @@ fn lud26_spec_vectors() {
             "{action}"
         );
     }
+
+    // ...and its transcript: registration, auto-mint, an internal transfer
+    let mint_pubkey = v["transcripts"]["steps"][0]["response"]["lnurlcash"]["mintPubkey"]
+        .as_str()
+        .expect("the transcript opens at the mint payRequest")
+        .to_string();
+    // registration itself is graded above, by its proofs
+    let graded = grade_transcript(&v["transcripts"], &mint_pubkey);
+    assert!(graded >= 6, "too little of the transcript graded: {graded}");
 }
 
 // ---- spends ----

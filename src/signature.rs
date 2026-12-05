@@ -34,31 +34,34 @@ use secp256k1::Message;
 use sha2::{Digest, Sha256};
 
 use crate::recoverable::{decode_cs1_with_amount, decode_cx1, encode_cx1, note_id_of};
-use crate::spend::{check_spend, decode_note, spend_domain_of, SpendVerdict};
+use crate::spend::{check_spend, decode_note, spend_domain_of, tagged_hash, SpendVerdict};
 
 const LIGHTNING_SIGNED_MESSAGE_PREFIX: &[u8] = b"Lightning Signed Message:";
 const DOMAIN_TAG: &str = "LNURLcash";
 
 // ---- the address-registration proof ----
 //
-// LUD-26: a share's own key proves the share is the registrant's.
+// LUD-26: a share's own key proves the share is the registrant's, over a
+// BIP-340 tagged hash (luds `139c239`):
 //
-//   register    sha256("LNURLcash:register:" || domain || ":" || username || ":" || cx1)
-//   update      sha256("LNURLcash:update:" || domain || ":" || username || ":" || new cx1)
-//   unregister  sha256("LNURLcash:unregister:" || domain || ":" || username)
+//   register    tagged_hash("LNURLcash/register",   domain || ":" || username || ":" || cx1)
+//   update      tagged_hash("LNURLcash/update",     domain || ":" || username || ":" || new cx1)
+//   unregister  tagged_hash("LNURLcash/unregister", domain || ":" || username)
 //
 // signed BIP-340 by the share's private key at S/a'/2/n', and verified
 // against x(P) of the cx1 being registered or, for update and unregister, the
 // one on file. A PUT carries an update `sig` by the key on file and a
 // register `newsig` by the new share.
 
-/// The message for `action` (`register`, `update` or `unregister`).
+/// The message for `action` (`register`, `update` or `unregister`), which
+/// the action's tag ([`address_proof_tag`]) hashes.
 ///
 /// `domain` is the SERVICE's own hostname: a URL or `host:port` is reduced
 /// to it, as for a spend (see [`spend_domain_of`]). `username` is lowercased,
-/// as LUD-26 has it signed and stored. `cx1` is the share being registered,
-/// or for `update` the new one, and must be absent for `unregister`; it is
-/// signed in its canonical lowercase spelling.
+/// and must be a LUD-16 username, `a-z0-9-_.` only
+/// ([`is_valid_username`]). `cx1` is the share being registered, or for
+/// `update` the new one, and must be absent for `unregister`; it is signed in
+/// its canonical lowercase spelling.
 pub fn address_proof_message(
     action: &str,
     domain: &str,
@@ -69,9 +72,9 @@ pub fn address_proof_message(
         crate::Error::Protocol("an address proof names the SERVICE's domain".into())
     })?;
     let username = username.trim().to_lowercase();
-    if username.is_empty() {
+    if !is_valid_username(&username) {
         return Err(crate::Error::Protocol(
-            "an address proof names a username".into(),
+            "an address proof names a LUD-16 username: a-z, 0-9, '-', '_' and '.' only".into(),
         ));
     }
     let cx1 = cx1
@@ -82,10 +85,8 @@ pub fn address_proof_message(
         })
         .transpose()?;
     match (action, cx1) {
-        ("register" | "update", Some(cx1)) => {
-            Ok(format!("{DOMAIN_TAG}:{action}:{domain}:{username}:{cx1}"))
-        }
-        ("unregister", None) => Ok(format!("{DOMAIN_TAG}:unregister:{domain}:{username}")),
+        ("register" | "update", Some(cx1)) => Ok(format!("{domain}:{username}:{cx1}")),
+        ("unregister", None) => Ok(format!("{domain}:{username}")),
         ("register" | "update", None) => Err(crate::Error::Protocol(format!(
             "a {action} proof binds the cx1 it puts on file"
         ))),
@@ -98,15 +99,40 @@ pub fn address_proof_message(
     }
 }
 
-/// [`address_proof_message`], hashed to the 32-byte digest that is signed:
-/// most Schnorr signers only accept 32 bytes.
+/// The BIP-340 tag an address proof for `action` is hashed under:
+/// `LNURLcash/register`, `LNURLcash/update` or `LNURLcash/unregister`.
+pub fn address_proof_tag(action: &str) -> crate::Result<String> {
+    match action {
+        "register" | "update" | "unregister" => Ok(format!("{DOMAIN_TAG}/{action}")),
+        _ => Err(crate::Error::Protocol(
+            "an address proof action is register, update or unregister".into(),
+        )),
+    }
+}
+
+/// [`address_proof_message`], hashed under [`address_proof_tag`] to the
+/// 32-byte digest that is signed: BIP-340's `tagged_hash`.
 pub fn address_proof_digest(
     action: &str,
     domain: &str,
     username: &str,
     cx1: Option<&str>,
 ) -> crate::Result<[u8; 32]> {
-    Ok(Sha256::digest(address_proof_message(action, domain, username, cx1)?.as_bytes()).into())
+    let message = address_proof_message(action, domain, username, cx1)?;
+    Ok(tagged_hash(
+        &address_proof_tag(action)?,
+        &[message.as_bytes()],
+    ))
+}
+
+/// A LUD-16 username as LUD-26 registers one: non-empty, `a-z0-9-_.` only.
+/// A SERVICE refuses any other, and reserves `mint` and `_` for its mint
+/// payRequest, which this does not check.
+pub fn is_valid_username(username: &str) -> bool {
+    !username.is_empty()
+        && username
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.'))
 }
 
 /// Sign an address proof as a raw 64-byte BIP-340 signature, with an

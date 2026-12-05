@@ -375,6 +375,103 @@ async fn split_produces_an_amount_and_its_change() {
     ));
 }
 
+/// A swap may mint any number of notes at whole-msat amounts (luds
+/// `67fbf61`); merging them back gives the value to the msat.
+#[tokio::test]
+async fn a_swap_splits_in_three_at_msat_amounts_and_merges_back() {
+    let mint = mint_or_skip!(&[]);
+    let client = Client::new();
+    let k1 = secret(90);
+    mint.credit(&k1, 21000).await;
+
+    let swapped = client
+        .swap_notes(&mint.callback(), std::slice::from_ref(&k1), &[5001, 999])
+        .await
+        .unwrap();
+    assert_eq!(mint.note_state(&k1).await.as_deref(), Some("burned"));
+    assert_eq!(swapped.k1s.len(), 3);
+    for ((note, value), certificate) in swapped
+        .k1s
+        .iter()
+        .zip([5001, 999, 15000])
+        .zip(&swapped.certificates)
+    {
+        let info = client.fetch_note_info(&mint.note_url(note)).await.unwrap();
+        assert_eq!(info.max_withdrawable, value);
+        assert!(verify_note_signature(
+            note,
+            &mint.url,
+            value,
+            certificate.as_deref().expect("one certificate per p"),
+            &mint.pubkey
+        ));
+    }
+
+    let merged = client
+        .merge_notes(&mint.callback(), &swapped.k1s)
+        .await
+        .unwrap();
+    let info = client
+        .fetch_note_info(&mint.note_url(&merged.k1))
+        .await
+        .unwrap();
+    assert_eq!(info.max_withdrawable, 21000);
+}
+
+/// A swap whose last output would be worth under 1000 msat is refused
+/// `insufficient value`, and nothing burns.
+#[tokio::test]
+async fn a_swap_leaving_under_a_satoshi_is_insufficient_value() {
+    let mint = mint_or_skip!(&[]);
+    let client = Client::new();
+    let k1 = secret(91);
+    mint.credit(&k1, 21000).await;
+    assert_eq!(lnurlcash_core::swap_remainder(21000, &[20001]), None);
+
+    let err = client
+        .split_note(&mint.callback(), std::slice::from_ref(&k1), 20001)
+        .await
+        .unwrap_err();
+    assert!(
+        err.is_reason(lnurlcash_core::errors::INSUFFICIENT_VALUE),
+        "{err:?}"
+    );
+    assert_eq!(mint.note_state(&k1).await.as_deref(), Some("outstanding"));
+}
+
+/// A note with a msat remainder melts into a whole-sat invoice: its
+/// withdrawRequest offers the value rounded down (luds `b071263`).
+#[tokio::test]
+async fn a_note_with_a_msat_remainder_melts_into_whole_satoshis() {
+    let mint = mint_or_skip!(&["--meltNeverSettles=true"]);
+    let client = Client::new();
+    let k1 = secret(92);
+    mint.credit(&k1, 21500).await;
+
+    let info = client.fetch_note_info(&mint.note_url(&k1)).await.unwrap();
+    assert_eq!(
+        (info.min_withdrawable, info.max_withdrawable),
+        info.melt_bounds()
+    );
+    assert_eq!(info.melt_bounds(), (21000, 21500));
+    assert_eq!(info.fees, mint_fees_of(&client, &mint).await);
+    client
+        .melt_note(&info.callback, &k1, "lnbc210n1pjqrstuvwxyz")
+        .await
+        .unwrap();
+    assert_eq!(mint.note_state(&k1).await.as_deref(), Some("pending"));
+}
+
+/// The fees a note's withdrawRequest advertises are the mint payRequest's.
+async fn mint_fees_of(client: &Client, mint: &MockMint) -> lnurlcash_core::MintFee {
+    client
+        .fetch_pay_request(&format!("{}/.well-known/lnurlp/mint", mint.url))
+        .await
+        .unwrap()
+        .mint_fee
+        .expect("a mint advertises its fees")
+}
+
 #[tokio::test]
 async fn merge_sums() {
     let mint = mint_or_skip!(&[]);
@@ -588,7 +685,7 @@ async fn mints_a_note_the_service_never_saw_the_secret_of() {
         .unwrap();
     // LUD-25 minting is comment-bound, so a mint MUST leave room for the
     // 64-character commitment. Without it there is nowhere to name the note.
-    assert!(pay.names_mint_output());
+    assert!(pay.is_mint());
     assert_eq!(pay.comment_allowed, Some(64));
     let withdraw_link = pay.withdraw_link.clone().expect("a minting payRequest");
 
@@ -596,10 +693,19 @@ async fn mints_a_note_the_service_never_saw_the_secret_of() {
     // it before paying. The SERVICE is told sha256 of it and nothing more.
     let mint_secret = secret(42);
     let invoice = client
-        .request_mint_invoice(&pay.callback, 21000, &mint_secret)
+        .request_mint_invoice(&pay, 21000, &mint_secret)
         .await
         .unwrap();
-    assert!(!invoice.disposable);
+    // the quoted credit is what the note will hold, at least what the fees
+    // give; parse_mint_invoice already refused anything less
+    let fee = pay.mint_fee.expect("a mint advertises its fees");
+    let credit = invoice
+        .credit_msat
+        .expect("a mint invoice quotes its credit");
+    assert!(
+        credit >= lnurlcash_core::apply_mint_fee(21000, fee),
+        "{credit}"
+    );
     let verify_url = invoice.verify.expect("LUD-21 verify");
     // the verify URL is an unguessable token, never the payment hash (luds
     // fd80cdd); the mock's settle hook takes either
@@ -654,7 +760,7 @@ async fn refuses_to_pay_for_a_note_it_cannot_name() {
     // A malformed commitment is refused before the request leaves, so a
     // WALLET never pays for a quote the SERVICE was always going to reject.
     let err = client
-        .request_mint_invoice(&pay.callback, 21000, "not-a-32-byte-secret")
+        .request_mint_invoice(&pay, 21000, "not-a-32-byte-secret")
         .await
         .unwrap_err();
     assert!(matches!(err, Error::RequestRefused(_)), "got {err:?}");
@@ -822,8 +928,11 @@ async fn a_redirect_carrying_a_spend_stays_on_its_host() {
             "callback": format!("{base}/w/cb"),
             "k1": k1,
             "maxWithdrawable": 21000,
-            "mintPubkey": format!("02{}", "aa".repeat(32)),
             "payLink": format!("{base}/.well-known/lnurlp/mint"),
+            "lnurlcash": {
+                "mintPubkey": format!("02{}", "aa".repeat(32)),
+                "fees": {"base_msat": 1000, "ppm": 2000},
+            },
         })
         .to_string()
     };
@@ -940,10 +1049,11 @@ async fn response_vectors_through_the_client() {
         );
         match result {
             Ok((signature, change_signature)) => {
-                assert_eq!(signature.as_deref(), case["signature"].as_str(), "{name}");
+                let certificates = &case["certificates"];
+                assert_eq!(signature.as_deref(), certificates[0].as_str(), "{name}");
                 assert_eq!(
                     change_signature.as_deref(),
-                    case["changeSignature"].as_str(),
+                    certificates[1].as_str(),
                     "{name}"
                 );
             }
@@ -1228,6 +1338,26 @@ async fn get_json(url: &str) -> Value {
     serde_json::from_str(&text).expect("JSON")
 }
 
+/// A request as the crate built it: a GET, or a swap's form POST.
+async fn send_json(request: &lnurlcash_core::Request) -> Value {
+    match request.method {
+        lnurlcash_core::Method::Get => get_json(&request.url).await,
+        lnurlcash_core::Method::Post => {
+            let text = reqwest::Client::new()
+                .post(&request.url)
+                .header("content-type", lnurlcash_core::protocol::FORM_CONTENT_TYPE)
+                .body(request.body.clone().expect("a POST has a body"))
+                .send()
+                .await
+                .expect("the mint is reachable")
+                .text()
+                .await
+                .expect("a body");
+            serde_json::from_str(&text).expect("JSON")
+        }
+    }
+}
+
 fn cp1_of(note_id: &str) -> String {
     encode_cp1(
         &hex::decode(note_id)
@@ -1360,7 +1490,7 @@ async fn an_output_already_in_use_is_refused_and_nothing_burns() {
         cp1_of(&note_id_of(&taken).expect("an id")),
     ] {
         let request = rotate_request_with_hash(&mint.callback(), &k1, &output).expect("builds");
-        let body = get_json(&request.url).await;
+        let body = send_json(&request).await;
         let err = parse_mutation(
             &body,
             MutationKind::Rotate,

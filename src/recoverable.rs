@@ -349,8 +349,8 @@ pub fn is_cx1(value: &str) -> bool {
 // ---- LUD-26: notes below a SERVICE's root ----
 //
 //   S            = m/139'/d1/d2/d3/d4      see crate::cash::derive_service_root
-//   S/a'/0/i     wallet: every note the wallet mints, rotates or merges into, and a split's p1
-//   S/a'/1/i     change: a split's p2
+//   S/a'/0/i     wallet: every note the wallet mints, rotates or merges into, and a split's outputs but the last
+//   S/a'/1/i     change: a split's last output
 //   S/a'/2/n'    share n, handed out as its cx1
 //   S/a'/2/n'/i  note i of share n, picked and credited by the SERVICE
 //
@@ -361,9 +361,9 @@ pub fn is_cx1(value: &str) -> bool {
 // share's keys can be derived from another's; note indices are not, and are
 // below 2^31.
 
-/// Every note the wallet mints, rotates or merges into, and a split's `p1`.
+/// Every note the wallet mints, rotates or merges into, and a split's outputs but the last.
 pub const CHAIN_WALLET: u32 = 0;
-/// A split's change `p2`.
+/// A split's change: its last output.
 pub const CHAIN_CHANGE: u32 = 1;
 /// The shares, each exported as a `cx1`.
 pub const CHAIN_SHARE: u32 = 2;
