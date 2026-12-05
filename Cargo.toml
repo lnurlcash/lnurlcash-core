@@ -7,7 +7,6 @@ rust-version = "1.85"
 description = "LNURLcash (LUD-25) bearer notes - the money-critical logic, with bindings for other languages"
 license = "MIT"
 repository = "https://github.com/lnurlcash/lnurlcash-core"
-homepage = "https://github.com/lnurlcash/lnurlcash-core"
 documentation = "https://docs.rs/lnurlcash-core"
 readme = "README.md"
 keywords = ["lnurl", "lightning", "bitcoin", "lnurlcash", "bearer"]
